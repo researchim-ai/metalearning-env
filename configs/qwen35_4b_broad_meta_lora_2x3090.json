@@ -1,0 +1,126 @@
+{
+  "model": "Qwen/Qwen3.5-4B",
+  "multimodal_model": true,
+  "visual_observations": false,
+  "qlora": false,
+  "bf16": true,
+  "attention": "sdpa",
+  "lora_rank": 16,
+  "lora_alpha": 32,
+  "target_modules": ".*language_model\\.layers\\.\\d+\\.(?:self_attn|linear_attn|mlp)\\.(?:q_proj|k_proj|v_proj|o_proj|in_proj_qkv|in_proj_z|in_proj_b|in_proj_a|out_proj|gate_proj|up_proj|down_proj)",
+  "per_device_batch_size": 1,
+  "gradient_accumulation_steps": 4,
+  "num_generations": 4,
+  "max_prompt_tokens": 6144,
+  "max_completion_length": 384,
+  "temperature": 1.0,
+  "beta": 0.0,
+  "learning_rate": 1e-06,
+  "sft_learning_rate": 2e-05,
+  "max_steps": 200,
+  "save_steps": 20,
+  "dataset_size": 96,
+  "seed_start": 0,
+  "seed": 42,
+  "cpu_threads": 1,
+  "output_dir": "runs/broad-meta/grpo",
+  "environment": "meta",
+  "meta_env": {
+    "backend": "mixture",
+    "families": [
+      "agent/tool_calibration",
+      "agent/symbolic_translation",
+      "agent/boolean_rule",
+      "agent/causal_intervention",
+      "agent/system_identification",
+      "agent/preference_learning",
+      "agent/contextual_bandit",
+      "agent/change_point_bandit",
+      "agent/memory_retrieval",
+      "agent/program_induction",
+      "agent/hidden_navigation",
+      "agent/budget_allocation",
+      "supervised/affine",
+      "supervised/sinusoid",
+      "supervised/classification",
+      "supervised/dynamics",
+      "policy_repair/reach",
+      "policy_repair/stabilize"
+    ],
+    "split": "train",
+    "action_budget": 12,
+    "backend_options": {
+      "backends": {
+        "agent": {
+          "support_size": 1,
+          "pool_size": 0,
+          "feedback_size": 12,
+          "query_size": 64,
+          "action_budget": 12,
+          "gradient_budget": 0,
+          "example_budget": 0,
+          "label_budget": 0,
+          "allowed_ops": [
+            "probe",
+            "deploy",
+            "reset",
+            "stop"
+          ],
+          "backend_options": {
+            "probe_budget": 8,
+            "difficulty": 0
+          }
+        },
+        "supervised": {
+          "support_size": 4,
+          "pool_size": 4,
+          "feedback_size": 16,
+          "query_size": 64,
+          "action_budget": 4,
+          "gradient_budget": 12,
+          "example_budget": 128,
+          "label_budget": 4,
+          "hidden": 8,
+          "allowed_ops": [
+            "edit",
+            "train",
+            "label",
+            "reset",
+            "stop"
+          ],
+          "backend_options": {}
+        },
+        "policy_repair": {
+          "action_budget": 4,
+          "gradient_budget": 0,
+          "example_budget": 0,
+          "label_budget": 0,
+          "allowed_ops": [
+            "edit",
+            "stop"
+          ],
+          "backend_options": {}
+        }
+      }
+    }
+  },
+  "algorithm": "interactive_grpo",
+  "trial": {
+    "episodes": 2,
+    "memory_mode": "learned",
+    "memory_chars": 512,
+    "history_actions": 1,
+    "objective": "last"
+  },
+  "clip_low": 0.2,
+  "clip_high": 0.28,
+  "standardize_advantages": true,
+  "policy_objective": "grpo",
+  "tasks_per_update": 2,
+  "advantage_std_floor": 0.02,
+  "curriculum": {
+    "enabled": true,
+    "uniform_fraction": 0.3,
+    "quality_spread_floor": 0.005
+  }
+}

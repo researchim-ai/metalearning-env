@@ -1,0 +1,58 @@
+{
+  "model": "Qwen/Qwen3.5-4B",
+  "multimodal_model": true,
+  "visual_observations": true,
+  "image_max_pixels": 65536,
+  "qlora": true,
+  "bf16": true,
+  "attention": "sdpa",
+  "lora_rank": 16,
+  "lora_alpha": 32,
+  "target_modules": ".*language_model\\.layers\\.\\d+\\.(?:self_attn|linear_attn|mlp)\\.(?:q_proj|k_proj|v_proj|o_proj|in_proj_qkv|in_proj_z|in_proj_b|in_proj_a|out_proj|gate_proj|up_proj|down_proj)",
+  "per_device_batch_size": 1,
+  "gradient_accumulation_steps": 4,
+  "num_generations": 4,
+  "max_prompt_tokens": 4096,
+  "max_completion_length": 768,
+  "temperature": 1.0,
+  "beta": 0.01,
+  "learning_rate": 1e-05,
+  "sft_learning_rate": 0.0001,
+  "max_steps": 500,
+  "save_steps": 50,
+  "dataset_size": 1024,
+  "seed_start": 0,
+  "seed": 42,
+  "cpu_threads": 1,
+  "output_dir": "runs/general-meta-repair-vlm",
+  "environment": "meta",
+  "meta_env": {
+    "backend": "policy_repair",
+    "split": "train",
+    "action_budget": 6,
+    "gradient_budget": 0,
+    "label_budget": 0,
+    "query_size": 128,
+    "allowed_ops": [
+      "edit",
+      "stop"
+    ],
+    "policy_env": {
+      "suite": "generalization",
+      "split": "train",
+      "tasks": [
+        "reach",
+        "stabilize"
+      ],
+      "hidden": 8,
+      "initialization": "repair",
+      "corruption": "mixed",
+      "dense_features": true,
+      "permute_hidden": true,
+      "sign_symmetry": true,
+      "edit_budget": 12,
+      "rollouts": 16,
+      "inner_horizon": 24
+    }
+  }
+}

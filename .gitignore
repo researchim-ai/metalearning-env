@@ -204,6 +204,8 @@ cython_debug/
 # .vscode/
 # Temporary file for partial code execution
 tempCodeRunnerFile.py
+runs/
+.hf-cache/
 
 # Ruff stuff:
 .ruff_cache/

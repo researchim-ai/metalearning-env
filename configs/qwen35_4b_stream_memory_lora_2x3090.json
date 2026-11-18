@@ -1,0 +1,144 @@
+{
+  "model": "Qwen/Qwen3.5-4B",
+  "multimodal_model": true,
+  "visual_observations": false,
+  "qlora": false,
+  "bf16": true,
+  "attention": "sdpa",
+  "lora_rank": 16,
+  "lora_alpha": 32,
+  "target_modules": ".*language_model\\.layers\\.\\d+\\.(?:self_attn|linear_attn|mlp)\\.(?:q_proj|k_proj|v_proj|o_proj|in_proj_qkv|in_proj_z|in_proj_b|in_proj_a|out_proj|gate_proj|up_proj|down_proj)",
+  "per_device_batch_size": 1,
+  "gradient_accumulation_steps": 4,
+  "num_generations": 4,
+  "max_prompt_tokens": 3072,
+  "max_completion_length": 192,
+  "temperature": 1.0,
+  "beta": 0.0,
+  "learning_rate": 1e-06,
+  "sft_learning_rate": 2e-05,
+  "max_steps": 200,
+  "save_steps": 20,
+  "dataset_size": 48,
+  "seed_start": 10000,
+  "seed": 42,
+  "cpu_threads": 1,
+  "output_dir": "runs/stream-memory/grpo",
+  "environment": "meta",
+  "meta_env": {
+    "backend": "stream_memory",
+    "families": [
+      "delayed_recall",
+      "fact_revision",
+      "scoped_recall"
+    ],
+    "split": "train",
+    "support_size": 1,
+    "pool_size": 0,
+    "feedback_size": 12,
+    "query_size": 6,
+    "action_budget": 50,
+    "gradient_budget": 0,
+    "example_budget": 0,
+    "label_budget": 0,
+    "allowed_ops": [
+      "advance",
+      "put",
+      "get",
+      "delete",
+      "answer",
+      "stop"
+    ],
+    "backend_options": {
+      "difficulty": 0,
+      "memory_slots": 8,
+      "storage_chars": 256
+    },
+    "action_cost": 0.0005
+  },
+  "algorithm": "interactive_grpo",
+  "trial": {
+    "episodes": 1,
+    "memory_mode": "learned",
+    "memory_chars": 0,
+    "history_actions": 0,
+    "objective": "last"
+  },
+  "clip_low": 0.2,
+  "clip_high": 0.28,
+  "standardize_advantages": true,
+  "policy_objective": "grpo",
+  "tasks_per_update": 2,
+  "advantage_std_floor": 0.02,
+  "curriculum": {
+    "enabled": true,
+    "uniform_fraction": 0.3,
+    "quality_spread_floor": 0.005,
+    "cells": [
+      {
+        "name": "delayed_recall-d0",
+        "family": "delayed_recall",
+        "backend_options": {
+          "difficulty": 0
+        }
+      },
+      {
+        "name": "delayed_recall-d1",
+        "family": "delayed_recall",
+        "backend_options": {
+          "difficulty": 1
+        }
+      },
+      {
+        "name": "delayed_recall-d2",
+        "family": "delayed_recall",
+        "backend_options": {
+          "difficulty": 2
+        }
+      },
+      {
+        "name": "fact_revision-d0",
+        "family": "fact_revision",
+        "backend_options": {
+          "difficulty": 0
+        }
+      },
+      {
+        "name": "fact_revision-d1",
+        "family": "fact_revision",
+        "backend_options": {
+          "difficulty": 1
+        }
+      },
+      {
+        "name": "fact_revision-d2",
+        "family": "fact_revision",
+        "backend_options": {
+          "difficulty": 2
+        }
+      },
+      {
+        "name": "scoped_recall-d0",
+        "family": "scoped_recall",
+        "backend_options": {
+          "difficulty": 0
+        }
+      },
+      {
+        "name": "scoped_recall-d1",
+        "family": "scoped_recall",
+        "backend_options": {
+          "difficulty": 1
+        }
+      },
+      {
+        "name": "scoped_recall-d2",
+        "family": "scoped_recall",
+        "backend_options": {
+          "difficulty": 2
+        }
+      }
+    ]
+  },
+  "sft_seed_start": 0
+}

@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "weight-space-env"
+version = "0.1.0"
+description = "Batched reinforcement learning environments for direct neural weight editing"
+requires-python = ">=3.10"
+dependencies = ["torch>=2.2", "numpy>=1.24", "gymnasium>=1.0,<2"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+llm = ["transformers==5.2.0", "trl==0.27.2", "peft==0.18.1", "accelerate>=1.4,<2", "datasets>=3,<6", "pillow>=10"]
+qlora = ["bitsandbytes>=0.49,<0.50"]
+
+[project.scripts]
+wse-train = "weight_space_env.train:main"
+wse-evaluate = "weight_space_env.evaluate:main"
+wse-benchmark = "weight_space_env.benchmark:main"
+wse-grpo = "weight_space_env.grpo:main"
+wse-rollout = "weight_space_env.rollout:main"
+wse-suite = "weight_space_env.suite:main"
+wse-compare = "weight_space_env.suite:compare_main"
+wse-meta = "weight_space_env.meta.cli:main"
+wse-student = "weight_space_env.meta.llm_cli:main"
+wse-recipe = "weight_space_env.meta.recipe:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

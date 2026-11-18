@@ -1,0 +1,518 @@
+{
+  "model": "Qwen/Qwen3.5-4B",
+  "multimodal_model": true,
+  "visual_observations": false,
+  "qlora": true,
+  "bf16": true,
+  "attention": "sdpa",
+  "lora_rank": 16,
+  "lora_alpha": 32,
+  "target_modules": ".*language_model\\.layers\\.\\d+\\.(?:self_attn|linear_attn|mlp)\\.(?:q_proj|k_proj|v_proj|o_proj|in_proj_qkv|in_proj_z|in_proj_b|in_proj_a|out_proj|gate_proj|up_proj|down_proj)",
+  "per_device_batch_size": 1,
+  "gradient_accumulation_steps": 4,
+  "num_generations": 4,
+  "max_prompt_tokens": 6144,
+  "max_completion_length": 768,
+  "temperature": 1.0,
+  "beta": 0.0,
+  "learning_rate": 1e-06,
+  "sft_learning_rate": 2e-05,
+  "max_steps": 200,
+  "save_steps": 20,
+  "dataset_size": 96,
+  "seed_start": 10000,
+  "seed": 42,
+  "cpu_threads": 1,
+  "output_dir": "runs/full-meta/grpo",
+  "environment": "meta",
+  "meta_env": {
+    "backend": "mixture",
+    "families": [
+      "agent/tool_calibration",
+      "agent/symbolic_translation",
+      "agent/boolean_rule",
+      "agent/causal_intervention",
+      "agent/system_identification",
+      "agent/preference_learning",
+      "agent/contextual_bandit",
+      "agent/change_point_bandit",
+      "agent/memory_retrieval",
+      "agent/program_induction",
+      "agent/hidden_navigation",
+      "agent/budget_allocation",
+      "supervised/affine",
+      "supervised/sinusoid",
+      "supervised/classification",
+      "supervised/dynamics",
+      "policy_repair/reach",
+      "policy_repair/stabilize",
+      "llm_student/knowledge",
+      "llm_student/rewrite",
+      "llm_student/classification",
+      "llm_student/extraction"
+    ],
+    "split": "train",
+    "action_budget": 12,
+    "backend_options": {
+      "backends": {
+        "agent": {
+          "support_size": 1,
+          "pool_size": 0,
+          "feedback_size": 12,
+          "query_size": 64,
+          "action_budget": 12,
+          "gradient_budget": 0,
+          "example_budget": 0,
+          "label_budget": 0,
+          "allowed_ops": [
+            "probe",
+            "deploy",
+            "reset",
+            "stop"
+          ],
+          "backend_options": {
+            "probe_budget": 8,
+            "difficulty": 0
+          }
+        },
+        "supervised": {
+          "support_size": 4,
+          "pool_size": 4,
+          "feedback_size": 16,
+          "query_size": 64,
+          "action_budget": 4,
+          "gradient_budget": 12,
+          "example_budget": 128,
+          "label_budget": 4,
+          "hidden": 8,
+          "allowed_ops": [
+            "edit",
+            "train",
+            "label",
+            "reset",
+            "stop"
+          ],
+          "backend_options": {}
+        },
+        "policy_repair": {
+          "action_budget": 4,
+          "gradient_budget": 0,
+          "example_budget": 0,
+          "label_budget": 0,
+          "allowed_ops": [
+            "edit",
+            "stop"
+          ],
+          "backend_options": {}
+        },
+        "llm_student": {
+          "support_size": 4,
+          "pool_size": 4,
+          "feedback_size": 6,
+          "query_size": 16,
+          "action_budget": 5,
+          "gradient_budget": 16,
+          "example_budget": 256,
+          "label_budget": 4,
+          "action_cost": 1e-05,
+          "gradient_cost": 1e-05,
+          "label_cost": 1e-05,
+          "invalid_cost": 0.002,
+          "allowed_ops": [
+            "synthesize",
+            "select",
+            "train",
+            "label",
+            "reset",
+            "stop"
+          ],
+          "backend_options": {
+            "student": {
+              "model": "Qwen/Qwen3-0.6B",
+              "device": "cuda:1",
+              "bf16": true,
+              "qlora": false,
+              "rank": 8,
+              "alpha": 16,
+              "target_modules": [
+                "q_proj",
+                "v_proj"
+              ],
+              "max_length": 768,
+              "context_tokens": 512,
+              "batch_size": 2,
+              "gradient_checkpointing": true,
+              "max_answer_tokens": 64
+            },
+            "synthetic_budget": 8,
+            "training_token_budget": 32768,
+            "max_example_chars": 1024,
+            "synthetic_cost": 5e-06,
+            "cost_per_1k_training_tokens": 1e-05,
+            "query_exact_match": false,
+            "dataset_token_budget": 1536,
+            "teacher_lrs": [
+              0.0001,
+              0.001
+            ],
+            "difficulty": 0,
+            "teacher_metric": "relative_loss",
+            "retention_size": 4,
+            "trial_overrides": {
+              "reward_mode": "relative_loss",
+              "retention_weight": 0.2,
+              "retention_tolerance": 0.02
+            }
+          }
+        }
+      }
+    }
+  },
+  "algorithm": "interactive_grpo",
+  "trial": {
+    "episodes": 2,
+    "memory_mode": "learned",
+    "memory_chars": 512,
+    "history_actions": 1,
+    "objective": "last"
+  },
+  "clip_low": 0.2,
+  "clip_high": 0.28,
+  "standardize_advantages": true,
+  "policy_objective": "grpo",
+  "tasks_per_update": 2,
+  "advantage_std_floor": 0.02,
+  "curriculum": {
+    "enabled": true,
+    "uniform_fraction": 0.3,
+    "quality_spread_floor": 0.005,
+    "cells": [
+      {
+        "name": "agent/tool_calibration/level0",
+        "family": "agent/tool_calibration",
+        "backend_options": {
+          "difficulty": 0
+        }
+      },
+      {
+        "name": "agent/tool_calibration/level1",
+        "family": "agent/tool_calibration",
+        "backend_options": {
+          "difficulty": 1
+        }
+      },
+      {
+        "name": "agent/symbolic_translation/level0",
+        "family": "agent/symbolic_translation",
+        "backend_options": {
+          "difficulty": 0
+        }
+      },
+      {
+        "name": "agent/symbolic_translation/level1",
+        "family": "agent/symbolic_translation",
+        "backend_options": {
+          "difficulty": 1
+        }
+      },
+      {
+        "name": "agent/boolean_rule/level0",
+        "family": "agent/boolean_rule",
+        "backend_options": {
+          "difficulty": 0
+        }
+      },
+      {
+        "name": "agent/boolean_rule/level1",
+        "family": "agent/boolean_rule",
+        "backend_options": {
+          "difficulty": 1
+        }
+      },
+      {
+        "name": "agent/causal_intervention/level0",
+        "family": "agent/causal_intervention",
+        "backend_options": {
+          "difficulty": 0
+        }
+      },
+      {
+        "name": "agent/causal_intervention/level1",
+        "family": "agent/causal_intervention",
+        "backend_options": {
+          "difficulty": 1
+        }
+      },
+      {
+        "name": "agent/system_identification/level0",
+        "family": "agent/system_identification",
+        "backend_options": {
+          "difficulty": 0
+        }
+      },
+      {
+        "name": "agent/system_identification/level1",
+        "family": "agent/system_identification",
+        "backend_options": {
+          "difficulty": 1
+        }
+      },
+      {
+        "name": "agent/preference_learning/level0",
+        "family": "agent/preference_learning",
+        "backend_options": {
+          "difficulty": 0
+        }
+      },
+      {
+        "name": "agent/preference_learning/level1",
+        "family": "agent/preference_learning",
+        "backend_options": {
+          "difficulty": 1
+        }
+      },
+      {
+        "name": "agent/contextual_bandit/level0",
+        "family": "agent/contextual_bandit",
+        "backend_options": {
+          "difficulty": 0
+        }
+      },
+      {
+        "name": "agent/contextual_bandit/level1",
+        "family": "agent/contextual_bandit",
+        "backend_options": {
+          "difficulty": 1
+        }
+      },
+      {
+        "name": "agent/change_point_bandit/level0",
+        "family": "agent/change_point_bandit",
+        "backend_options": {
+          "difficulty": 0
+        }
+      },
+      {
+        "name": "agent/change_point_bandit/level1",
+        "family": "agent/change_point_bandit",
+        "backend_options": {
+          "difficulty": 1
+        }
+      },
+      {
+        "name": "agent/memory_retrieval/level0",
+        "family": "agent/memory_retrieval",
+        "backend_options": {
+          "difficulty": 0
+        }
+      },
+      {
+        "name": "agent/memory_retrieval/level1",
+        "family": "agent/memory_retrieval",
+        "backend_options": {
+          "difficulty": 1
+        }
+      },
+      {
+        "name": "agent/program_induction/level0",
+        "family": "agent/program_induction",
+        "backend_options": {
+          "difficulty": 0
+        }
+      },
+      {
+        "name": "agent/program_induction/level1",
+        "family": "agent/program_induction",
+        "backend_options": {
+          "difficulty": 1
+        }
+      },
+      {
+        "name": "agent/hidden_navigation/level0",
+        "family": "agent/hidden_navigation",
+        "backend_options": {
+          "difficulty": 0
+        }
+      },
+      {
+        "name": "agent/hidden_navigation/level1",
+        "family": "agent/hidden_navigation",
+        "backend_options": {
+          "difficulty": 1
+        }
+      },
+      {
+        "name": "agent/budget_allocation/level0",
+        "family": "agent/budget_allocation",
+        "backend_options": {
+          "difficulty": 0
+        }
+      },
+      {
+        "name": "agent/budget_allocation/level1",
+        "family": "agent/budget_allocation",
+        "backend_options": {
+          "difficulty": 1
+        }
+      },
+      {
+        "name": "supervised/affine/level0",
+        "family": "supervised/affine",
+        "overrides": {
+          "support_size": 8,
+          "gradient_budget": 12
+        }
+      },
+      {
+        "name": "supervised/affine/level1",
+        "family": "supervised/affine",
+        "overrides": {
+          "support_size": 4,
+          "gradient_budget": 6
+        }
+      },
+      {
+        "name": "supervised/sinusoid/level0",
+        "family": "supervised/sinusoid",
+        "overrides": {
+          "support_size": 8,
+          "gradient_budget": 12
+        }
+      },
+      {
+        "name": "supervised/sinusoid/level1",
+        "family": "supervised/sinusoid",
+        "overrides": {
+          "support_size": 4,
+          "gradient_budget": 6
+        }
+      },
+      {
+        "name": "supervised/classification/level0",
+        "family": "supervised/classification",
+        "overrides": {
+          "support_size": 8,
+          "gradient_budget": 12
+        }
+      },
+      {
+        "name": "supervised/classification/level1",
+        "family": "supervised/classification",
+        "overrides": {
+          "support_size": 4,
+          "gradient_budget": 6
+        }
+      },
+      {
+        "name": "supervised/dynamics/level0",
+        "family": "supervised/dynamics",
+        "overrides": {
+          "support_size": 8,
+          "gradient_budget": 12
+        }
+      },
+      {
+        "name": "supervised/dynamics/level1",
+        "family": "supervised/dynamics",
+        "overrides": {
+          "support_size": 4,
+          "gradient_budget": 6
+        }
+      },
+      {
+        "name": "policy_repair/reach/level0",
+        "family": "policy_repair/reach",
+        "overrides": {
+          "action_budget": 4
+        }
+      },
+      {
+        "name": "policy_repair/reach/level1",
+        "family": "policy_repair/reach",
+        "overrides": {
+          "action_budget": 2
+        }
+      },
+      {
+        "name": "policy_repair/stabilize/level0",
+        "family": "policy_repair/stabilize",
+        "overrides": {
+          "action_budget": 4
+        }
+      },
+      {
+        "name": "policy_repair/stabilize/level1",
+        "family": "policy_repair/stabilize",
+        "overrides": {
+          "action_budget": 2
+        }
+      },
+      {
+        "name": "llm_student/knowledge/level0",
+        "family": "llm_student/knowledge",
+        "backend_options": {
+          "difficulty": 0,
+          "support_noise": 0.0
+        }
+      },
+      {
+        "name": "llm_student/knowledge/level1",
+        "family": "llm_student/knowledge",
+        "backend_options": {
+          "difficulty": 1,
+          "support_noise": 0.5
+        }
+      },
+      {
+        "name": "llm_student/rewrite/level0",
+        "family": "llm_student/rewrite",
+        "backend_options": {
+          "difficulty": 0,
+          "support_noise": 0.0
+        }
+      },
+      {
+        "name": "llm_student/rewrite/level1",
+        "family": "llm_student/rewrite",
+        "backend_options": {
+          "difficulty": 1,
+          "support_noise": 0.5
+        }
+      },
+      {
+        "name": "llm_student/classification/level0",
+        "family": "llm_student/classification",
+        "backend_options": {
+          "difficulty": 0,
+          "support_noise": 0.0
+        }
+      },
+      {
+        "name": "llm_student/classification/level1",
+        "family": "llm_student/classification",
+        "backend_options": {
+          "difficulty": 1,
+          "support_noise": 0.5
+        }
+      },
+      {
+        "name": "llm_student/extraction/level0",
+        "family": "llm_student/extraction",
+        "backend_options": {
+          "difficulty": 0,
+          "support_noise": 0.0
+        }
+      },
+      {
+        "name": "llm_student/extraction/level1",
+        "family": "llm_student/extraction",
+        "backend_options": {
+          "difficulty": 1,
+          "support_noise": 0.5
+        }
+      }
+    ]
+  },
+  "sft_recovery_fraction": 0.25,
+  "sft_seed_start": 0
+}

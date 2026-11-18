@@ -1,0 +1,137 @@
+{
+  "model": "Qwen/Qwen3.5-4B",
+  "multimodal_model": true,
+  "visual_observations": false,
+  "qlora": true,
+  "bf16": true,
+  "attention": "sdpa",
+  "lora_rank": 16,
+  "lora_alpha": 32,
+  "target_modules": ".*language_model\\.layers\\.\\d+\\.(?:self_attn|linear_attn|mlp)\\.(?:q_proj|k_proj|v_proj|o_proj|in_proj_qkv|in_proj_z|in_proj_b|in_proj_a|out_proj|gate_proj|up_proj|down_proj)",
+  "per_device_batch_size": 1,
+  "gradient_accumulation_steps": 4,
+  "num_generations": 4,
+  "max_prompt_tokens": 6144,
+  "max_completion_length": 384,
+  "temperature": 1.0,
+  "beta": 0.0,
+  "learning_rate": 1e-06,
+  "sft_learning_rate": 0.0001,
+  "max_steps": 100,
+  "save_steps": 25,
+  "dataset_size": 24,
+  "seed_start": 10000,
+  "seed": 42,
+  "cpu_threads": 1,
+  "output_dir": "runs/transfer-7730196b6a47c676/test_unseen",
+  "environment": "meta",
+  "meta_env": {
+    "backend": "harness",
+    "families": [
+      "extraction"
+    ],
+    "split": "test_id",
+    "support_size": 3,
+    "pool_size": 4,
+    "feedback_size": 3,
+    "query_size": 8,
+    "action_budget": 12,
+    "gradient_budget": 4,
+    "example_budget": 64,
+    "label_budget": 0,
+    "action_cost": 1e-05,
+    "gradient_cost": 1e-05,
+    "label_cost": 1e-05,
+    "invalid_cost": 0.002,
+    "allowed_ops": [
+      "configure",
+      "evaluate",
+      "reset",
+      "stop",
+      "train",
+      "checkpoint",
+      "restore",
+      "delete_checkpoint"
+    ],
+    "backend_options": {
+      "student": {
+        "model": "Qwen/Qwen3-0.6B",
+        "device": "cuda:1",
+        "bf16": true,
+        "qlora": false,
+        "rank": 8,
+        "alpha": 16,
+        "target_modules": [
+          "q_proj",
+          "v_proj"
+        ],
+        "max_length": 768,
+        "context_tokens": 512,
+        "batch_size": 2,
+        "gradient_checkpointing": true,
+        "max_answer_tokens": 16
+      },
+      "evaluation_budget": 3,
+      "solver_call_cost": 0.001,
+      "fact_count": 4,
+      "query_exact_match": false,
+      "enable_training": true,
+      "training_token_budget": 8192,
+      "retention_size": 4,
+      "checkpoint_slots": 2,
+      "checkpoint_bytes": 268435456
+    }
+  },
+  "algorithm": "interactive_grpo",
+  "trial": {
+    "episodes": 2,
+    "memory_mode": "learned",
+    "memory_chars": 384,
+    "history_actions": 1,
+    "objective": "last",
+    "retention_weight": 0.2,
+    "reward_mode": "relative_loss",
+    "accuracy_weight": 0.0,
+    "retention_tolerance": 0.02
+  },
+  "clip_low": 0.2,
+  "clip_high": 0.28,
+  "standardize_advantages": true,
+  "policy_objective": "grpo",
+  "sft_seed_start": 0,
+  "sft_recovery_fraction": 0.0,
+  "curriculum": {
+    "enabled": false,
+    "uniform_fraction": 0.3,
+    "quality_spread_floor": 0.005,
+    "cells": [
+      {
+        "name": "extraction-d0",
+        "family": "extraction",
+        "backend_options": {
+          "difficulty": 0
+        }
+      },
+      {
+        "name": "extraction-d1",
+        "family": "extraction",
+        "backend_options": {
+          "difficulty": 1
+        }
+      }
+    ]
+  },
+  "transfer_protocol": {
+    "version": "family-transfer-v1",
+    "train_groups": [
+      "text/classification",
+      "text/knowledge",
+      "text/rewrite"
+    ],
+    "heldout_groups": [
+      "text/extraction"
+    ],
+    "id": "7730196b6a47c676",
+    "role": "test_unseen"
+  }
+}
