@@ -205,7 +205,7 @@ class StudentEngine:
         return results
 
     @torch.no_grad()
-    def evaluate(self,state,rows,context="",exact=False):
+    def evaluate(self,state,rows,context="",exact=False,*,groups=None):
         self.activate(state)
         self.model.eval()
         encoded = [self.encode(row,context) for row in rows]
@@ -230,24 +230,42 @@ class StudentEngine:
             result["generation_tokens"] = generated_tokens
         if not torch.isfinite(values).all():
             raise FloatingPointError("Nonfinite student evaluation")
+        if groups is not None:
+            if len(groups)!=len(rows):
+                raise ValueError("One evaluation group required per example")
+            result["groups"]={}
+            for name in sorted(set(groups)):
+                ids=[i for i,g in enumerate(groups) if g==name]
+                metrics={"examples":len(ids),"score":(-values[ids]).exp().mean().item(),
+                         "content_loss":sum(content_losses[i] for i in ids)/len(ids)}
+                if correct:
+                    metrics["exact_match"]=sum(correct[i] for i in ids)/len(ids)
+                result["groups"][name]=metrics
         return result
 
-    def train(self,state,encoded,steps,lr,kind,weight_decay):
+    def train(self,state,encoded,steps,lr,kind,weight_decay,rule=None):
         from peft import get_peft_model_state_dict
         self.activate(state)
         parameters = [p for p in self.model.parameters() if p.requires_grad]
-        optimizer = (torch.optim.AdamW(parameters,lr=lr,weight_decay=weight_decay) if kind == "adamw"
-                     else torch.optim.SGD(parameters,lr=lr,weight_decay=weight_decay))
-        if state["optimizer_kind"] == kind and state["optimizer"] is not None:
-            optimizer.load_state_dict(copy.deepcopy(state["optimizer"]))
-            for group in optimizer.param_groups:
-                group.update(lr=lr,weight_decay=weight_decay)
+        saved = state["optimizer"] if state["optimizer_kind"] == kind else None
+        if kind == "rule":
+            from .optimizer_rules import adapter_step, validate_rule
+            validate_rule(rule)
+            # transform replaces tensors out of place, so CPU snapshots stay immutable.
+            moments = {k:tuple(t.to(self.device) for t in pair) for k,pair in (saved or {}).items()}
+        else:
+            cls = {"adamw":torch.optim.AdamW,"sgd":torch.optim.SGD}[kind]
+            optimizer = cls(parameters,lr=lr,weight_decay=weight_decay)
+            if saved is not None:
+                optimizer.load_state_dict(copy.deepcopy(saved))
+                for group in optimizer.param_groups:
+                    group.update(lr=lr,weight_decay=weight_decay)
         self.model.train()
         train_before = None
         try:
             with torch.enable_grad():
                 for step in range(steps):
-                    optimizer.zero_grad(set_to_none=True)
+                    self.model.zero_grad(set_to_none=True)
                     epoch_loss = 0.
                     # One logical step covers the chosen dataset; replay microbatches
                     # have the same mean-per-example objective regardless of length.
@@ -262,7 +280,10 @@ class StudentEngine:
                     norm = torch.nn.utils.clip_grad_norm_(parameters,1.)
                     if not torch.isfinite(norm):
                         raise FloatingPointError("Nonfinite student gradient")
-                    optimizer.step()
+                    if kind=="rule":
+                        adapter_step(parameters,rule,moments,lr,weight_decay)
+                    else:
+                        optimizer.step()
                     if step == 0:
                         train_before = epoch_loss
             adapter = cpu_tree(get_peft_model_state_dict(self.model))
@@ -279,9 +300,11 @@ class StudentEngine:
             diagnostics = {"train_loss_before":train_before,"train_loss_after":train_after,
                 "train_content_loss_after":content_after,"gradient_norm_before_clip":norm.item(),"adapter_update_norm":delta,
                 "diagnostic_tokens":sum(len(row[0]) for row in encoded),"lr":lr,"optimizer":kind}
-            return {"adapter":adapter,"optimizer":cpu_tree(optimizer.state_dict()),"optimizer_kind":kind,"diagnostics":diagnostics}
+            if kind=="rule":
+                diagnostics["rule"]=copy.deepcopy(rule)
+            return {"adapter":adapter,"optimizer":cpu_tree(moments if kind=="rule" else optimizer.state_dict()),"optimizer_kind":kind,"diagnostics":diagnostics}
         finally:
-            optimizer.zero_grad(set_to_none=True)
+            self.model.zero_grad(set_to_none=True)
             self.model.eval()
 
 
@@ -294,5 +317,24 @@ def student_engine(options):
     return _engine(json.dumps(options,sort_keys=True))
 
 
+@lru_cache(maxsize=1)
+def _teacher_engine(key):
+    # Separate cache avoids evicting the active learner on each teacher call.
+    return StudentEngine(json.loads(key))
+
+
+def distillation_teacher(options):
+    if "teacher" not in options:
+        return student_engine(options["student"])
+    spec = options["teacher"]
+    if not isinstance(spec,dict) or not spec.get("model"):
+        raise ValueError("teacher must specify a model")
+    spec = {"device":options["student"].get("device","cpu"),"gradient_checkpointing":False,**spec}
+    if torch.device(spec["device"]) != torch.device(options["student"].get("device","cpu")):
+        raise ValueError("Use the student device for the distillation teacher")
+    return _teacher_engine(json.dumps(spec,sort_keys=True))
+
+
 def clear_student_cache():
     _engine.cache_clear()
+    _teacher_engine.cache_clear()

@@ -7,7 +7,11 @@ from collections import defaultdict
 import numpy as np
 
 
-METRICS = ("meta_return", "weighted_query_auc", "last_query_score", "adaptation_gain",
+METRICS = ("search_proposals","search_committed","search_found_gain","search_best_selected","valid_choice","choice_tie","lower_loss_choice","archive_reads","archive_exposed","research_experiments","research_adoptions","research_tokens",
+           "last_direct_score","last_direct_gain","last_direct_exact_match",
+           "last_two_hop_score","last_two_hop_gain","last_two_hop_exact_match",
+           "last_repair_gap", "initial_damage", "meta_return", "weighted_query_auc", "last_query_score", "adaptation_gain",
+           "weighted_query_gain", "weighted_utility_gain", "invalid_actions", "gradient_steps", "gradient_examples",
            "cost", "last_query_exact_match", "weighted_exact_match_auc",
            "weighted_retention_penalty", "last_mean_forgetting", "last_backward_transfer", "last_task_coverage")
 

@@ -13,6 +13,8 @@ VERSION='family-transfer-v1'
 def family_group(config,family):
     backend,local = family.split('/',1) if config.backend=='mixture' else (config.backend,family)
     # These backends reuse the same task generator: holding out only one is leakage.
+    if backend=="repair_lab":
+        backend="supervised"
     return ('text' if backend in ('llm_student','harness','continual_harness') else backend)+'/'+local
 
 

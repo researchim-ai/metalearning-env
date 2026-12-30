@@ -48,6 +48,12 @@ def create_episode(config=MetaConfig(), seed=None, family=None):
     if config.backend == "harness" and config.backend not in BACKENDS:
         from .harness import HarnessEpisode
         register_backend("harness", HarnessEpisode)
+    if config.backend == "repair_lab" and config.backend not in BACKENDS:
+        from .repair_lab import RepairLab
+        register_backend("repair_lab",RepairLab)
+    if config.backend == "inner_rl" and config.backend not in BACKENDS:
+        from .inner_rl import InnerRLEpisode
+        register_backend("inner_rl", InnerRLEpisode)
     if config.backend == "stream_memory" and config.backend not in BACKENDS:
         from .stream_memory import StreamMemoryEpisode
         register_backend("stream_memory", StreamMemoryEpisode)

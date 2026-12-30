@@ -22,6 +22,22 @@ def optimizer_plan(config, optimizer="adam", lr=0.03, active_ids=None, scope="al
 
 @torch.no_grad()
 def teacher_plan(episode):
+    if episode.config.backend == "repair_lab":
+        from .repair_lab import repair_policy
+        branch,plan=episode.clone(),[]
+        while not branch.done:
+            action=repair_policy(branch.snapshot())["action"]
+            branch.step(action)
+            plan.append(action)
+        return {"plan":plan}
+    if episode.config.backend == "inner_rl":
+        from .inner_rl import inner_policy
+        branch, plan = episode.clone(), []
+        while not branch.done:
+            action = inner_policy(branch.snapshot())["action"]
+            branch.step(action)
+            plan.append(action)
+        return {"plan":plan}
     if episode.config.backend == "continual_harness":
         from .continual import teacher_plan as continual_teacher
         return continual_teacher(episode)
@@ -58,6 +74,13 @@ def teacher_plan(episode):
         for optimizer in ("sgd", "adam"):
             for lr in (0.01, 0.05, 0.15):
                 candidates.append(optimizer_plan(episode.config, optimizer, lr))
+        if episode.config.backend_options.get("optimizer_rules"):
+            from .optimizer_rules import DEFAULT_RULE
+            for rule in (DEFAULT_RULE, [{"op":"normalize"}], [{"op":"sign"}]):
+                candidate = optimizer_plan(episode.config,"rule",.03)
+                for action in candidate["plan"]:
+                    action["rule"] = rule
+                candidates.append(candidate)
         if episode.config.hidden:
             for lr in (0.05, 0.15):
                 candidates.append(optimizer_plan(episode.config, "adam", lr, scope="head"))

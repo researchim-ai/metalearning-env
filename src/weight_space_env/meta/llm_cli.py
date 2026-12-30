@@ -9,7 +9,7 @@ import torch
 from ..grpo import load_config,load_model
 from .backends import create_episode
 from .config import meta_config
-from .llm_baselines import LLM_BASELINES,llm_baseline
+from .llm_baselines import CHOICE_BASELINES,CURRICULUM_BASELINES,LLM_BASELINES,llm_baseline
 from .session import execute_plan
 from .trial_evaluation import compare,run,write_run
 from .trials import TrialConfig,decode_reply,trial_observation,update_memory
@@ -22,6 +22,16 @@ def main():
     predict.add_argument("--student-adapter",required=True)
     predict.add_argument("--question",required=True)
     predict.add_argument("--device",help="Override exported student device, e.g. cpu or cuda:1")
+    search = sub.add_parser("discover")
+    search.add_argument("--config",required=True)
+    search.add_argument("--cases",type=int,default=8)
+    search.add_argument("--generations",type=int,default=1)
+    search.add_argument("--seed-rule",action="append",default=[],help="Include a rule.json at the search LR")
+    search.add_argument("--archive",help="SQLite archive of past rules and used training tasks")
+    search.add_argument("--ranks",nargs="+",type=int,help="Compare LoRA ranks at fixed alpha/rank")
+    search.add_argument("--lr",type=float,default=2e-4)
+    search.add_argument("--seed-start",type=int,default=2000000)
+    search.add_argument("--output-dir",default="runs/rule-search")
     pilot = sub.add_parser("pilot")
     pilot.add_argument("--config",required=True)
     pilot.add_argument("--cases",type=int,default=16)
@@ -62,6 +72,21 @@ def main():
         print(json.dumps(engine.generate(state,args.question,saved["context"])))
         return
     root = load_config(args.config)
+    if args.command == "discover":
+        from .rule_search import discover
+        report=discover(meta_config(root),args.cases,args.seed_start,args.lr,
+                        generations=args.generations,archive_path=args.archive,ranks=args.ranks,
+                        seed_rules=[load_config(path) for path in args.seed_rule])
+        output=Path(args.output_dir)
+        output.mkdir(parents=True,exist_ok=True)
+        root["meta_env"]["backend_options"]["student"]=report["student"]
+        root["meta_env"]["backend_options"]["teacher_recipe"]=report["recipe"]
+        for name,data in (("search",report),("rule",report["recipe"]),("warmstart",root)):
+            (output/(name+".json")).write_text(json.dumps(data,indent=2,allow_nan=False)+"\n")
+        print(json.dumps({"rank":report["student"].get("rank",8),"recipe":report["recipe"],
+                          "steps":report["total_gradient_steps"],"recalled":len(report["recalled"]),
+                          "audit_delta_vs_adamw":report["audit_delta_vs_adamw"]}))
+        return
     if args.command == "pilot":
         from .pilot import run_pilot
         from .trials import trial_config
@@ -79,8 +104,16 @@ def main():
     if args.command == "benchmark":
         from .trials import trial_config
         reference,comparisons = None,{}
-        names = args.baselines or [name for name in LLM_BASELINES if (name != "fewshot" or "context" in cfg.allowed_ops)
+        from .adaptive_search import BASELINES as search_baselines
+        defaults=CHOICE_BASELINES if "choose" in cfg.allowed_ops else [n for n in LLM_BASELINES if n not in (*CHOICE_BASELINES,*search_baselines)]
+        if "propose" in cfg.allowed_ops:
+            defaults=search_baselines
+        names = args.baselines or [name for name in defaults if (name != "fewshot" or "context" in cfg.allowed_ops)
+                                   and (name not in ("research_lora","explore_lora") or "experiment" in cfg.allowed_ops)
+                                   and (name != "rule_lora" or cfg.backend_options.get("optimizer_rules"))
+                                   and (name not in CURRICULUM_BASELINES or cfg.backend_options.get("curriculum"))
                                    and (name != "active_lora" or "label" in cfg.allowed_ops)
+                                   and (name != "distill_lora" or "distill" in cfg.allowed_ops)
                                    and (name != "curated_lora" or "select" in cfg.allowed_ops)]
         for name in names:
             report = run(cfg,trial_config(root),lambda n=name:llm_baseline(n),args.cases,(args.split,),args.seed_start)

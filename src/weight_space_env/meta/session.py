@@ -33,6 +33,9 @@ class MetaSession:
     """
     def __init__(self, config=MetaConfig(), seed=None, family=None):
         self.config = config
+        self.rules = config.backend_options.get("optimizer_rules", False)
+        if type(self.rules) is not bool:
+            raise ValueError("optimizer_rules must be boolean")
         self.seed = config.seed if seed is None else seed
         self.task = sample_task(config, self.seed, family)
         self.family = self.task.family
@@ -71,7 +74,7 @@ class MetaSession:
     @torch.no_grad()
     def snapshot(self):
         available = [i for i in range(len(self.task.pool.x)) if i not in self.revealed]
-        return {"task": self.family, "description": self.task.description, "kind": self.task.kind,
+        obs = {"task": self.family, "description": self.task.description, "kind": self.task.kind,
             "model": self.learner.snapshot(),
             "support": {"indices": list(range(len(self.support.x))), "inputs": self.support.x.tolist(),
                         "labels": self.support.y.tolist(),
@@ -94,13 +97,20 @@ class MetaSession:
                 "reset": {"op": "reset", "note": "Restore initial weights and clear optimizer state; spent budgets are not refunded."},
                 "stop": {"op": "stop"}}}
 
+        if self.rules:
+            from .optimizer_rules import CONTRACT
+            obs["actions"]["train"]["optimizers"].append("rule")
+            obs["actions"]["optimizer_rule"] = copy.deepcopy(CONTRACT)
+            obs["diagnostics"] = copy.deepcopy(self.learner.diagnostics)
+        return obs
+
     def _apply(self, action):
         if (not isinstance(action, dict) or action.get("op") not in self.config.allowed_ops
                 or action.get("op") not in ("edit", "train", "label", "reset", "stop")):
             raise ValueError("Unknown or disabled operation")
         op = action["op"]
         if op == "train":
-            if set(action)-{"op", "steps", "lr", "optimizer", "scope", "indices", "weight_decay"}:
+            if set(action)-{"op", "steps", "lr", "optimizer", "scope", "indices", "weight_decay", "rule"}:
                 raise ValueError("Unknown train arguments")
             steps = action.get("steps", 4)
             if type(steps) is not int or not 1 <= steps <= self.config.gradient_budget-self.gradient_steps:
@@ -108,7 +118,12 @@ class MetaSession:
             lr = finite_number(action.get("lr", 0.03), 1e-5, 1., "lr")
             decay = finite_number(action.get("weight_decay", 0), 0., 0.1, "weight_decay")
             optimizer, scope = action.get("optimizer", "sgd"), action.get("scope", "all")
-            if optimizer not in ("sgd", "adam") or scope not in ("all", "head"):
+            if optimizer == "rule" and self.rules:
+                from .optimizer_rules import validate_rule
+                validate_rule(action.get("rule"))
+            elif optimizer not in ("sgd","adam") or "rule" in action:
+                raise ValueError("Unknown or disabled optimizer rule")
+            if scope not in ("all", "head"):
                 raise ValueError("Unknown optimizer or parameter scope")
             indices = action.get("indices", list(range(len(self.support.x))))
             self._indices(indices, len(self.support.x))
@@ -119,7 +134,7 @@ class MetaSession:
             self.gradient_examples += steps*len(indices)
             self.total_cost += steps*self.config.gradient_cost
             self.learner.train(self.task, self.support.x[indices], self.support.y[indices],
-                               steps, lr, optimizer, scope, decay)
+                               steps, lr, optimizer, scope, decay, action.get("rule"))
         elif op == "label":
             if set(action) != {"op", "ids"}:
                 raise ValueError("label requires exactly op and ids")

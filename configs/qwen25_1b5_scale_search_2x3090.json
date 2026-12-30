@@ -1,0 +1,107 @@
+{
+  "model": "Qwen/Qwen2.5-1.5B-Instruct",
+  "multimodal_model": false,
+  "visual_observations": false,
+  "qlora": true,
+  "bf16": true,
+  "attention": "sdpa",
+  "lora_rank": 16,
+  "lora_alpha": 32,
+  "target_modules": [
+    "q_proj",
+    "v_proj"
+  ],
+  "per_device_batch_size": 1,
+  "gradient_accumulation_steps": 1,
+  "num_generations": 4,
+  "max_prompt_tokens": 8192,
+  "max_completion_length": 80,
+  "temperature": 1.0,
+  "beta": 0.0,
+  "learning_rate": 1e-06,
+  "sft_learning_rate": 0.0001,
+  "max_steps": 48,
+  "save_steps": 25,
+  "dataset_size": 8,
+  "seed_start": 10000,
+  "seed": 42,
+  "cpu_threads": 1,
+  "output_dir": "runs/qwen25_1b5-search-scale",
+  "environment": "meta",
+  "meta_env": {
+    "backend": "llm_student",
+    "families": [
+      "knowledge",
+      "knowledge_chain"
+    ],
+    "split": "train",
+    "support_size": 4,
+    "pool_size": 4,
+    "feedback_size": 4,
+    "query_size": 8,
+    "action_budget": 3,
+    "gradient_budget": 6,
+    "example_budget": 96,
+    "label_budget": 4,
+    "action_cost": 1e-05,
+    "gradient_cost": 1e-05,
+    "label_cost": 0.001,
+    "invalid_cost": 0.002,
+    "allowed_ops": [
+      "propose",
+      "commit"
+    ],
+    "backend_options": {
+      "student": {
+        "model": "Qwen/Qwen3-0.6B",
+        "device": "cuda:1",
+        "bf16": true,
+        "qlora": false,
+        "rank": 8,
+        "alpha": 16,
+        "target_modules": [
+          "q_proj",
+          "v_proj"
+        ],
+        "max_length": 768,
+        "context_tokens": 512,
+        "batch_size": 2,
+        "gradient_checkpointing": true,
+        "max_answer_tokens": 16
+      },
+      "fact_count": 4,
+      "synthetic_budget": 8,
+      "training_token_budget": 32768,
+      "max_example_chars": 1024,
+      "synthetic_cost": 5e-06,
+      "cost_per_1k_training_tokens": 1e-05,
+      "query_exact_match": false,
+      "dataset_token_budget": 1536,
+      "closed_book": true,
+      "retention_size": 4,
+      "teacher_metric": "relative_loss",
+      "search_pair_sft": false,
+      "optimizer_rules": true,
+      "search_init_scales": [
+        0.25,
+        1.0
+      ]
+    }
+  },
+  "algorithm": "interactive_grpo",
+  "trial": {
+    "episodes": 1,
+    "memory_mode": "none",
+    "memory_chars": 0,
+    "history_actions": 1,
+    "objective": "last",
+    "reward_mode": "relative_loss",
+    "retention_weight": 0.2
+  },
+  "clip_low": 0.2,
+  "clip_high": 0.28,
+  "standardize_advantages": true,
+  "policy_objective": "grpo",
+  "sft_seed_start": 0,
+  "credit_assignment": "attempt_return_to_go"
+}

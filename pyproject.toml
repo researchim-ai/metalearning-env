@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "weight-space-env"
+name = "metalearning-env"
 version = "0.1.0"
-description = "Batched reinforcement learning environments for direct neural weight editing"
+description = "Meta-learning environments for language agents that adapt other models"
 requires-python = ">=3.10"
 dependencies = ["torch>=2.2", "numpy>=1.24", "gymnasium>=1.0,<2"]
 
@@ -15,6 +15,7 @@ llm = ["transformers==5.2.0", "trl==0.27.2", "peft==0.18.1", "accelerate>=1.4,<2
 qlora = ["bitsandbytes>=0.49,<0.50"]
 
 [project.scripts]
+metalearning-env = "weight_space_env.meta.cli:main"
 wse-train = "weight_space_env.train:main"
 wse-evaluate = "weight_space_env.evaluate:main"
 wse-benchmark = "weight_space_env.benchmark:main"

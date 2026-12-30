@@ -30,6 +30,10 @@ class TrialConfig:
     memory_chars: int = 512
     history_actions: int = 1
     storage_mode: str = "enabled"
+    archive_limit: int = 3
+    rotate_archive_scores: bool = False
+    search_mode: str = "live"
+    choice_mode: str = "live"
     adaptation_mode: str = "both"
     checkpoint_mode: str = "enabled"
     replay_mode: str = "enabled"
@@ -54,10 +58,18 @@ class TrialConfig:
             raise ValueError("Invalid checkpoint_mode")
         if self.adaptation_mode not in ("both","harness_only","weights_only","neither"):
             raise ValueError("Invalid adaptation_mode")
+        if self.search_mode not in ("live","flip_probe","no_probe"):
+            raise ValueError("Invalid search mode")
+        if self.choice_mode not in ("live","hidden","reverse_slots","swap_measurements","raw"):
+            raise ValueError("Unknown choice_mode")
+        if type(self.rotate_archive_scores) is not bool:
+            raise ValueError("rotate_archive_scores must be boolean")
+        if type(self.archive_limit) is not int or not 0<=self.archive_limit<=3:
+            raise ValueError("archive_limit must be an integer from zero to three")
         if self.storage_mode not in ("enabled", "disabled"):
             raise ValueError("storage_mode must be enabled or disabled")
-        if self.memory_mode not in ("learned", "none", "summary"):
-            raise ValueError("memory_mode must be learned, none or summary")
+        if self.memory_mode not in ("learned", "none", "summary", "within_attempt"):
+            raise ValueError("memory_mode must be learned, none, within_attempt or summary")
         if type(self.memory_chars) is not int or self.memory_chars<0:
             raise ValueError("memory_chars must be nonnegative")
         if type(self.history_actions) is not int or self.history_actions<0:
@@ -94,6 +106,8 @@ def episode_trial_config(options,episode):
 
 
 def trial_observation(episode, options, index, memory):
+    if getattr(episode,"search",None):
+        episode.search.mode="hidden" if options.feedback_mode=="frozen" else options.search_mode
     obs = episode.snapshot()
     history = obs.get("recent_history", [])
     obs["recent_history"] = history[-options.history_actions:] if options.history_actions else []
@@ -101,8 +115,21 @@ def trial_observation(episode, options, index, memory):
                     "memory": memory, "memory_chars_limit": options.memory_chars,
                     "objective":{"reward_mode":options.reward_mode,"cost_weight":options.cost_weight,
                         "retention_weight":options.retention_weight,"retention_tolerance":options.retention_tolerance}}
+    if "comparison" in obs and options.feedback_mode=="frozen":
+        obs["comparison"]["loss_millionths"]=dict.fromkeys(("A","B"))
+        if "A_minus_B" in obs["comparison"]:
+            obs["comparison"]["A_minus_B"]=None
+    if "research" in obs:
+        if options.storage_mode=="disabled" and obs["research"]["recalled"] is not None:
+            obs["research"]["recalled"]=[]
+        if options.feedback_mode=="frozen" and obs["research"]["pending"]:
+            for key in ("delta_ppm","losses","winner"):
+                obs["research"]["pending"].pop(key,None)
     if options.feedback_mode == "frozen":
         obs["feedback"] = copy.deepcopy(episode.initial_feedback)
+        if "experiments" in obs:
+            for slot in obs["experiments"]["saved_feedback"]:
+                obs["experiments"]["saved_feedback"][slot]=dict(episode.initial_feedback)
         for row in obs["recent_history"]:
             if "feedback" in row:
                 row["feedback"] = copy.deepcopy(episode.initial_feedback)
@@ -157,7 +184,7 @@ def decode_reply(reply, limit):
 
 
 def update_memory(options, proposed, action, event, observation, index):
-    if options.memory_mode=="learned":
+    if options.memory_mode in ("learned","within_attempt"):
         return proposed
     if options.memory_mode=="none":
         return ""
@@ -178,8 +205,17 @@ def run_trial(prototype, policy, options=TrialConfig(), visual=False):
     if options.retention_weight and not getattr(getattr(prototype,"task",None),"retention",None):
         raise ValueError("Retention reward requires private retention probes")
     branches, trajectory, memory = [], [], ""
+    prior=[]
     for index in range(options.episodes):
+        if options.memory_mode == "within_attempt":
+            memory = ""
         episode = prototype.clone()
+        if getattr(episode,"choice",None):
+            episode.choice.mode=options.choice_mode
+        if getattr(episode,"research",None):
+            episode.research.configure(options,prior)
+        if episode.config.backend == "repair_lab":
+            getattr(episode,"inner",episode).checkpoints_enabled = options.checkpoint_mode == "enabled"
         if episode.config.backend == "continual_harness":
             getattr(episode,"inner",episode).replay_enabled = options.replay_mode == "enabled"
         if episode.config.backend in ("harness","continual_harness"):
@@ -204,6 +240,8 @@ def run_trial(prototype, policy, options=TrialConfig(), visual=False):
             memory = update_memory(options,proposed_memory,action,public_event,observation,index)
             trajectory.append({"attempt": index+1, "reply": copy.deepcopy(reply),
                                "malformed": malformed, "event": event, "memory": memory})
+        if getattr(episode,"research",None):
+            prior.extend(episode.research.findings)
         branches.append(episode)
     # This is the first access to query metrics anywhere in the trial.
     results = [episode.finish() for episode in branches]
@@ -216,7 +254,16 @@ def run_trial(prototype, policy, options=TrialConfig(), visual=False):
     weighted_penalty = sum(w*p for w,p in zip(options.weights(),penalties))
     weighted_utility = sum(w*g for w,g in zip(options.weights(),utilities))
     auc = sum((i+1)*s for i,s in enumerate(scores))/sum(range(1, len(scores)+1))
-    report = {"trial_config": asdict(options), "episodes": results, "trajectory": trajectory,
+    # Query-derived targets are computed only after the final interaction.
+    rewards = [w*(u-p)-options.cost_weight*r["cost"]
+               for w,u,p,r in zip(options.weights(),utilities,penalties,results)]
+    future = 0.
+    returns_to_go = []
+    for reward in reversed(rewards):
+        future += reward
+        returns_to_go.append(future)
+    report = {"reward_by_attempt":rewards, "return_to_go":returns_to_go[::-1],
+        "trial_config": asdict(options), "episodes": results, "trajectory": trajectory,
         "weighted_query_gain": weighted_gain, "weighted_utility_gain":weighted_utility,
         "utility_by_attempt":utilities,"retention_penalty_by_attempt":penalties,
         "weighted_retention_penalty":weighted_penalty,
@@ -231,10 +278,28 @@ def run_trial(prototype, policy, options=TrialConfig(), visual=False):
         "backend_usage": {key:sum(r.get("backend_usage",{}).get(key,0) for r in results)
                           for key in {k for r in results for k in r.get("backend_usage",{})}},
         "outer_usage": dict(getattr(policy, "usage", {}))}
+    if "search" in results[-1]:
+        report.update(results[-1]["search"]["metrics"])
+    if "choice_metrics" in results[-1]:
+        report.update(results[-1]["choice_metrics"])
+    if "archive_reads" in report["backend_usage"]:
+        usage=report["backend_usage"]
+        report.update(archive_reads=usage["archive_reads"],archive_exposed=int(usage["archive_reads"]>0),
+                      research_experiments=usage["experiments"],research_adoptions=usage["adoptions"],
+                      research_tokens=usage["training_tokens"])
     if all("exact_match" in r["final_query"] for r in results):
         accuracies = [r["final_query"]["exact_match"] for r in results]
         report["last_query_exact_match"] = accuracies[-1]
         report["weighted_exact_match_auc"] = sum((i+1)*s for i,s in enumerate(accuracies))/sum(range(1,len(accuracies)+1))
+    for group,metrics in results[-1]["final_query"].get("groups",{}).items():
+        initial=results[-1]["initial_query"]["groups"][group]
+        report[f"last_{group}_score"]=metrics["score"]
+        report[f"last_{group}_gain"]=metrics["score"]-initial["score"]
+        if "exact_match" in metrics:
+            report[f"last_{group}_exact_match"]=metrics["exact_match"]
+    if "repair" in results[-1]:
+        report["last_repair_gap"]=results[-1]["repair"]["remaining_gap"]
+        report["initial_damage"]=results[-1]["repair"]["damage"]
     if "continual" in results[-1]:
         continual=results[-1]["continual"]
         report["last_mean_forgetting"]=continual["mean_forgetting"]

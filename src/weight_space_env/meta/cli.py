@@ -52,20 +52,23 @@ def main():
     s = sub.add_parser("trial")
     s.add_argument("--config",required=True)
     s.add_argument("--adapter")
+    s.add_argument("--optimizer-rule",help="Replay a discovered rule JSON on LoRA students")
     from .llm_baselines import LLM_BASELINES
     from .agent_baselines import BASELINES as AGENT_BASELINES
-    s.add_argument("--baseline",choices=tuple(dict.fromkeys(("noop","adam","feedback_adam","multitask_baseline","harness_source","harness_joint",*LLM_BASELINES,*AGENT_BASELINES))))
+    s.add_argument("--baseline",choices=tuple(dict.fromkeys(("noop","adam","feedback_adam","sgd","rms_momentum","multitask_baseline","harness_source","harness_joint",*LLM_BASELINES,*AGENT_BASELINES))))
     s.add_argument("--cases",type=int,default=32)
     s.add_argument("--splits",nargs="+",choices=("train","validation","test_id","test_ood"),default=["test_id"])
     s.add_argument("--seed-start",type=int,default=1000000)
-    s.add_argument("--memory-mode",choices=("learned","none","summary"))
+    s.add_argument("--memory-mode",choices=("learned","none","summary","within_attempt"))
     s.add_argument("--replay-mode",choices=("enabled","disabled"))
     s.add_argument("--train-selection-mode",choices=("selected","all_support"))
     s.add_argument("--checkpoint-mode",choices=("enabled","disabled"))
     s.add_argument("--adaptation-mode",choices=("both","harness_only","weights_only","neither"))
-    s.add_argument("--storage-mode",choices=("enabled","disabled"),help="Ablate explicit stream-memory storage; preserves task identity")
+    s.add_argument("--storage-mode",choices=("enabled","disabled"),help="Ablate stream or research memory; preserves task identity")
     s.add_argument("--feedback-mode",choices=("live","frozen"))
     s.add_argument("--ablation-suite",action="store_true",help="Run matched reference and applicable ablations; loads controller once")
+    s.add_argument("--student-suite",help="JSON mapping of target names to student model overrides")
+    s.add_argument("--references",nargs="+",help="Fixed baselines for the cross-student suite")
     s.add_argument("--ablations",nargs="+",help="Restrict suite to named ablations")
     s.add_argument("--cells",action="store_true",help="Uniformly evaluate each curriculum cell; cases is per cell")
     s.add_argument("--exact-match",action="store_true",help="Additionally generate student query answers (llm_student only)")
@@ -132,6 +135,10 @@ def main():
         from .trial_evaluation import baseline, run as run_trials, write_run as write_trials
         if args.ablations and not args.ablation_suite:
             p.error("--ablations requires --ablation-suite")
+        if args.references and not args.student_suite:
+            p.error("--references requires --student-suite")
+        if args.student_suite and (args.ablation_suite or "train" in args.splits):
+            p.error("Student suite requires evaluation splits and a separate run from ablations")
         root=load_config(args.config)
         from .transfer import validate_transfer
         validate_transfer(root,adapter=args.adapter)
@@ -167,7 +174,15 @@ def main():
             available=variants(cfg,options)
             if len(set(args.ablations))!=len(args.ablations) or set(args.ablations)-available.keys():
                 p.error("Applicable ablations: "+", ".join(available))
-        if args.baseline:
+        recipe=None
+        if args.optimizer_rule:
+            from .rule_search import rule_policy
+            if args.baseline or args.adapter or cfg.backend!="llm_student" or not cfg.backend_options.get("optimizer_rules"):
+                p.error("--optimizer-rule requires a rule-enabled llm_student without --baseline or --adapter")
+            recipe=load_config(args.optimizer_rule)
+            policy=rule_policy(recipe)
+            factory=lambda:policy
+        elif args.baseline:
             if cfg.backend == "llm_student" and args.baseline not in (*LLM_BASELINES,"multitask_baseline"):
                 p.error("LLM student requires a student baseline, e.g. fixed_lora or source_synthesis")
             factory=lambda:baseline(args.baseline)
@@ -183,11 +198,20 @@ def main():
             from .backends import episode_families
             evaluation_cells = TaskCurriculum(cfg, {**root.get("curriculum",{}), "enabled": False},
                                              families=episode_families(cfg)).cells
+        if args.student_suite:
+            from .student_suite import run_student_suite
+            report=run_student_suite(cfg,options,factory,load_config(args.student_suite),args.output_dir,
+                cases=args.cases,splits=args.splits,seed_start=args.seed_start,
+                cells=evaluation_cells if args.cells else None,visual=root.get("visual_observations",False),
+                references=args.references,policy={"model":root.get("model"),"adapter":args.adapter,
+                    "baseline":args.baseline,"optimizer_rule":recipe,"transfer_protocol":root.get("transfer_protocol")})
+            print(json.dumps({"status":report["status"],"students":list(report["students"]),"output_dir":args.output_dir}))
+            return
         if args.ablation_suite:
             from .ablations import run_suite
             report=run_suite(cfg,options,factory,args.output_dir,args.cases,tuple(args.splits),args.seed_start,
                 root.get("visual_observations",False),evaluation_cells,args.cells,args.ablations,
-                policy_identity={"model":root.get("model"),"adapter":args.adapter,"baseline":args.baseline,"transfer_protocol":root.get("transfer_protocol")},
+                policy_identity={"model":root.get("model"),"adapter":args.adapter,"baseline":args.baseline,"optimizer_rule":recipe,"transfer_protocol":root.get("transfer_protocol")},
                 progress=lambda name,status:print(json.dumps({"variant":name,"status":status}),flush=True))
             print(json.dumps({"status":report["status"],"variants":len(report["runs"]),"output_dir":args.output_dir}))
             return
@@ -198,7 +222,14 @@ def main():
             report=run_trials(cfg,options,factory,args.cases,tuple(args.splits),args.seed_start,root.get("visual_observations",False))
         if root.get("transfer_protocol"):
             report["transfer_protocol"]=root["transfer_protocol"]
+        if recipe:
+            report["optimizer_rule"]=recipe
         write_trials(report,args.output_dir)
+        if args.splits==["train"]:
+            from .research import initial_memory,merge_findings,save_memory
+            notebook=initial_memory(cfg)
+            if notebook is not None:
+                save_memory(args.output_dir,root,merge_findings(notebook,report["records"]))
         print(json.dumps({"cases":len(report["records"]),"output_dir":args.output_dir}))
         return
     if args.command == "compare":

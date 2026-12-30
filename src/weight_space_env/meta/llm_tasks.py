@@ -121,8 +121,8 @@ def _sample_clean_task(config, seed, family=None):
         return _external(config, seed, family)
     generator = rng(seed, config.split, "text-task")
     family = family or config.families[torch.randint(len(config.families), (), generator=generator).item()]
-    if family not in ("knowledge", "rewrite", "classification", "extraction"):
-        raise ValueError("Built-in LLM families: knowledge, rewrite, classification, extraction")
+    if family not in ("knowledge", "knowledge_chain", "rewrite", "classification", "extraction"):
+        raise ValueError("Unknown built-in text task family")
     sizes = [config.support_size, config.pool_size, config.feedback_size, config.query_size]
     namespace = hashlib.sha256(f"{config.split}:{seed}".encode()).hexdigest()[:6]
     difficulty = config.backend_options.get("difficulty",0)
@@ -130,6 +130,8 @@ def _sample_clean_task(config, seed, family=None):
         raise ValueError("Text task difficulty must be 0, 1 or 2")
     if family in ("classification","extraction"):
         return _structured_task(config,seed,family,generator,sizes,namespace,difficulty)
+    if family == "knowledge_chain":
+        return _chain_task(config,seed,generator,sizes,namespace,difficulty)
     if family == "knowledge":
         count = config.backend_options.get("fact_count", (4,8,12)[difficulty])
         if type(count) is not int or not 2 <= count <= 128:
@@ -222,9 +224,83 @@ def _structured_task(config,seed,family,generator,sizes,namespace,difficulty):
     return TextTask(f"{config.split}:{family}:{seed}",family,description,source,*partitions,[])
 
 
-def public_augmentations(observation):
+def _chain_task(config, seed, generator, sizes, namespace, difficulty):
+    count = config.backend_options.get("fact_count",(4,8,12)[difficulty])
+    if type(count) is not int or not 2 <= count <= 128 or config.query_size < 2:
+        raise ValueError("knowledge_chain requires 2..128 chains and query_size >= 2")
+    curriculum = config.backend_options.get("curriculum",False)
+    if curriculum and (count%2 or max(sizes[2:])>count):
+        raise ValueError("curriculum requires even fact_count >= feedback_size and query_size")
+    links = torch.randperm(count,generator=generator).tolist()
+    codes = torch.randperm(900,generator=generator)[:count].tolist()
+    boxes = [f"box_{namespace}_{i}" for i in range(count)]
+    people = [f"user_{namespace}_{i}" for i in range(count)]
+    if curriculum:
+        # Split by randomly ordered owners, independent of the numeric suffix.
+        people = [people[i] for i in torch.randperm(count,generator=generator).tolist()]
+    facts = [{"entity":p,"attribute":"box","value":boxes[links[i]]} for i,p in enumerate(people)]
+    facts += [{"entity":b,"attribute":"code","value":str(100+codes[i])} for i,b in enumerate(boxes)]
+    source = "\n".join(f"{f['entity']} has {f['attribute']} {f['value']}." for f in facts)
+    parts = []
+    for role,size in enumerate(sizes):
+        order = torch.randperm(count,generator=generator).tolist()
+        if curriculum and role>=2:
+            # First half of owners for practice and feedback, second for query.
+            owners = [j for j in order if (j<count//2)==(role==2)]
+        rows = []
+        for i in range(size):
+            # Only atomic facts may be revealed through support and label actions.
+            linked = role >= 2 and i%2 == 1
+            j = order[(i//2 if role>=2 else i)%count]
+            if curriculum and linked:
+                j = owners[i//2]
+            who = people[j] if linked else boxes[j]
+            code = codes[links[j] if linked else j]
+            if linked:
+                template = ("Give the code for the box assigned to {}." if role==2 else
+                            "Which code opens the box belonging to {}?")
+            else:
+                template = ("What code opens {}?", "Find the code of {}.",
+                            "Give the code for {}.", "Which code unlocks {}?")[role]
+            if role==3 and config.split=="test_ood":
+                template = "Owner {}. Report their box's access number." if linked else "Container {}. Report its access number."
+            rows.append({"input":f"Request {role}-{i}. "+template.format(who),"output":str(100+code)})
+        parts.append(rows)
+    return TextTask(f"{config.split}:knowledge_chain:{seed}","knowledge_chain",
+                    "Learn box assignments and access codes. For a box or its owner answer with the numeric code only.",
+                    source,*parts,facts)
+
+
+def chain_practice(facts):
+    """Provide both atomic links for held-out owners, never the composed target."""
+    codes = {f["entity"]:f["value"] for f in facts if f["attribute"]=="code"}
+    owners = [f for f in facts if f["attribute"]=="box"]
+    banks = {"direct":[],"two_hop":[]}
+    for i,fact in enumerate(owners):
+        owner,box = fact["entity"],fact["value"]
+        composed = i<len(owners)//2
+        bank = banks["two_hop" if composed else "direct"]
+        bank.append({"input":f"Which box belongs to {owner}?","output":box})
+        question = f"Box code for owner {owner}?" if composed else f"Access code for {box}?"
+        bank.append({"input":question,"output":codes[box]})
+    return banks
+
+
+def public_augmentations(observation, *, compose=True):
     """A deliberately simple source-grounded synthesis baseline, no private access."""
     facts = observation.get("public_facts", [])
+    if observation.get("task","").split("/")[-1]=="knowledge_chain" and facts:
+        codes = {f["entity"]:f["value"] for f in facts if f["attribute"]=="code"}
+        pairs = []
+        for f in facts:
+            if f["attribute"]=="box" and f["value"] in codes:
+                box = f["value"]
+                pairs.append({"input":f"Access code for {box}?","output":codes[box]})
+                if compose:
+                    pairs.append({"input":f"Box code for owner {f['entity']}?","output":codes[box]})
+                else:
+                    pairs.append({"input":f"Which box belongs to {f['entity']}?","output":box})
+        return pairs
     if facts:
         return [{"input": f"What is the {f['attribute']} of {f['entity']}?", "output": f["value"]} for f in facts]
     return [{"input": "Please answer this task. "+p["input"], "output": p["output"]}

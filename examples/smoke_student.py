@@ -39,10 +39,11 @@ def tiny_base(path):
 
 class StudentFixtureSampler(LanguageSampler):
     counter = 0
+    baseline = "source_synthesis"
 
     def __init__(self,*args,**kwargs):
         super().__init__(*args,**kwargs)
-        self.policy = llm_baseline("source_synthesis" if type(self).counter % 2 == 0 else "noop",lr=0.001,steps=1)
+        self.policy = llm_baseline(self.baseline if type(self).counter % 2 == 0 else "noop",lr=0.001,steps=1)
         type(self).counter += 1
 
     @torch.no_grad()
@@ -64,6 +65,7 @@ class StudentFixtureSampler(LanguageSampler):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--output-dir",default="runs/smoke-student")
+    p.add_argument("--research",action="store_true",help="Exercise matched tests and persistent research memory")
     args = p.parse_args()
     torch.set_num_threads(1)
     root = Path(args.output_dir)
@@ -82,9 +84,15 @@ def main():
             backend_options=dict(student=dict(model=str(base),device="cpu",bf16=False,rank=2,alpha=4,
                 target_modules="all-linear",max_length=1024,context_tokens=768,batch_size=1),
                 fact_count=3,synthetic_budget=3,training_token_budget=8192,query_exact_match=True)))
+    if args.research:
+        cfg.update(max_prompt_tokens=7500,sft_recovery_fraction=0.)
+        cfg["meta_env"].update(action_budget=4,gradient_budget=4)
+        cfg["meta_env"]["backend_options"]["optimizer_rules"]=True
+        cfg["meta_env"]["allowed_ops"].extend(["experiment","adopt","recall"])
+        StudentFixtureSampler.baseline="research_lora"
     (root/"config.json").write_text(json.dumps(cfg,indent=2)+"\n")
     episode = create_episode(meta_config(cfg),0,"knowledge")
-    result = run_trial(episode,llm_baseline("source_synthesis",lr=0.001,steps=1),TrialConfig(episodes=2))
+    result = run_trial(episode,llm_baseline(StudentFixtureSampler.baseline,lr=0.001,steps=1),TrialConfig(episodes=2))
     assert result["gradient_steps"] > 0 and result["backend_usage"]["training_tokens"] > 0
     (root/"inner-trial.json").write_text(json.dumps(result,indent=2)+"\n")
     episode.step({"op":"train","steps":1,"lr":0.001})
@@ -99,6 +107,9 @@ def main():
         assert result["optimizer_steps"] == 1
         resumed = train({**forced,"max_steps":2},resume=str(root/"scripted-grpo"))
         assert resumed["optimizer_steps"] == 2
+        if args.research:
+            assert result["metrics"][-1]["research_memory_size"]==2
+            assert resumed["metrics"][-1]["research_memory_size"]==4
     finally:
         module.LanguageSampler = original
     sampled = {**cfg,"max_completion_length":12,"output_dir":str(root/"stochastic-grpo")}

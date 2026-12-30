@@ -21,6 +21,8 @@ class MLPLearner:
         self.m = torch.zeros_like(self.weights)
         self.v = torch.zeros_like(self.weights)
         self.adam_steps = 0
+        self.rule_state = {}
+        self.diagnostics = {}
 
     def forward(self, x, weights=None):
         weights = self.weights if weights is None else weights
@@ -41,11 +43,15 @@ class MLPLearner:
 
     def reset(self):
         self.weights = self.initial_weights.clone()
+        self.rule_state.clear()
+        self.diagnostics.clear()
         self.m.zero_()
         self.v.zero_()
         self.adam_steps = 0
 
-    def train(self, task, x, y, steps, lr, optimizer, scope, weight_decay):
+    def train(self, task, x, y, steps, lr, optimizer, scope, weight_decay, rule=None):
+        from .optimizer_rules import transform
+        rule_state = dict(self.rule_state)
         # Work locally and commit atomically after success; no outer graph.
         weights, m, v, count = self.weights.clone(), self.m.clone(), self.v.clone(), self.adam_steps
         mask = torch.ones_like(weights)
@@ -57,15 +63,24 @@ class MLPLearner:
                 loss = task.loss(self.forward(x, weights), y)
                 grad = torch.autograd.grad(loss, weights)[0].detach()
                 grad = (grad+weight_decay*weights.detach())*mask
-                grad = grad/grad.norm().clamp_min(1.0)
+                raw_grad = grad
+                if optimizer == "rule":
+                    update = transform(grad, rule, rule_state, mask.bool())
+                else:
+                    grad = grad/grad.norm().clamp_min(1.0)
+                    update = grad
                 if optimizer == "adam":
                     count += 1
                     m = 0.9*m+0.1*grad
                     v = 0.999*v+0.001*grad.square()
                     update = (m/(1-0.9**count))/((v/(1-0.999**count)).sqrt()+1e-8)
-                else:
-                    update = grad
+                previous = weights.detach()
                 weights = (weights.detach()-lr*update*mask).clamp(-self.config.weight_limit, self.config.weight_limit)
                 if not torch.isfinite(weights).all() or not torch.isfinite(loss):
                     raise FloatingPointError("Nonfinite inner optimization; weights rolled back")
+        self.rule_state = rule_state
+        if self.config.backend_options.get("optimizer_rules"):
+            self.diagnostics = {"last_gradient_norm":raw_grad.norm().item(),
+                                "last_update_norm":(weights-previous).norm().item(),
+                                "optimizer":optimizer, "active_rule_states":sorted(rule_state)}
         self.weights, self.m, self.v, self.adam_steps = weights.detach(), m.detach(), v.detach(), count

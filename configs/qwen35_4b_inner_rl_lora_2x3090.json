@@ -1,0 +1,67 @@
+{
+  "model": "Qwen/Qwen3.5-4B",
+  "multimodal_model": true,
+  "visual_observations": false,
+  "qlora": false,
+  "bf16": true,
+  "attention": "sdpa",
+  "lora_rank": 16,
+  "lora_alpha": 32,
+  "target_modules": ".*language_model\\.layers\\.\\d+\\.(?:self_attn|linear_attn|mlp)\\.(?:q_proj|k_proj|v_proj|o_proj|in_proj_qkv|in_proj_z|in_proj_b|in_proj_a|out_proj|gate_proj|up_proj|down_proj)",
+  "per_device_batch_size": 1,
+  "gradient_accumulation_steps": 4,
+  "num_generations": 4,
+  "max_prompt_tokens": 6144,
+  "max_completion_length": 384,
+  "temperature": 1.0,
+  "beta": 0.0,
+  "learning_rate": 1e-06,
+  "sft_learning_rate": 2e-05,
+  "max_steps": 200,
+  "save_steps": 20,
+  "dataset_size": 96,
+  "seed_start": 0,
+  "seed": 42,
+  "cpu_threads": 1,
+  "output_dir": "runs/inner-rl/grpo",
+  "environment": "meta",
+  "meta_env": {
+    "backend": "inner_rl",
+    "families": [
+      "linear_bandit",
+      "quadratic_bandit",
+      "hidden_bandit"
+    ],
+    "input_dim": 4,
+    "output_dim": 3,
+    "action_budget": 5,
+    "gradient_budget": 32,
+    "example_budget": 512,
+    "feedback_size": 64,
+    "query_size": 512,
+    "label_budget": 0,
+    "allowed_ops": [
+      "train",
+      "reset",
+      "stop"
+    ],
+    "gradient_cost": 0.0002
+  },
+  "algorithm": "interactive_grpo",
+  "trial": {
+    "episodes": 2,
+    "memory_chars": 256,
+    "objective": "late"
+  },
+  "clip_low": 0.2,
+  "clip_high": 0.28,
+  "standardize_advantages": true,
+  "policy_objective": "grpo",
+  "tasks_per_update": 2,
+  "advantage_std_floor": 0.02,
+  "curriculum": {
+    "enabled": true,
+    "uniform_fraction": 0.4
+  },
+  "credit_assignment": "attempt_return_to_go"
+}

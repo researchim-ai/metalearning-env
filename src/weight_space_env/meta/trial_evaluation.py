@@ -1,4 +1,5 @@
 from dataclasses import asdict, replace
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -25,7 +26,7 @@ def baseline(name):
     from .llm_baselines import LLM_BASELINES,llm_baseline
     if name in LLM_BASELINES and name != "noop":
         return llm_baseline(name)
-    if name not in ("noop", "adam", "feedback_adam"):
+    if name not in ("noop", "adam", "feedback_adam", "sgd", "rms_momentum"):
         raise ValueError("Unknown cross-episode baseline")
 
     def policy(obs):
@@ -42,32 +43,54 @@ def baseline(name):
         if name=="feedback_adam" and memory.get("attempt")==obs["trial"]["attempt"] and current<memory.get("score",current):
             lr = max(1e-4, lr/2)
         action = {"op":"train","steps":min(4,remaining),"lr":lr,"optimizer":"adam"} if remaining else {"op":"stop"}
+        if remaining and name=="sgd":
+            action["optimizer"]="sgd"
+        if remaining and name=="rms_momentum":
+            from .optimizer_rules import DEFAULT_RULE
+            if "optimizer_rule" not in obs["actions"]:
+                raise ValueError("rms_momentum requires optimizer_rules=true")
+            action.update(optimizer="rule",rule=DEFAULT_RULE)
         note = json.dumps({"lr":lr,"score":round(current,5),"attempt":obs["trial"]["attempt"]},separators=(",",":"))
         return {"action":action,"memory":note[:obs["trial"]["memory_chars_limit"]]}
     return policy
 
 
 def run(config, options, policy_factory, cases=32, splits=("test_id",), seed_start=1000000, visual=False):
+    return run_matched(config,{"reference":options},policy_factory,cases,splits,seed_start,visual)["reference"]
+
+
+def run_matched(config, trials, policy_factory, cases, splits, seed_start, visual):
+    """Reuse one immutable prototype per case. Only records survive the case."""
     if cases<1:
         raise ValueError("cases must be positive")
-    records = []
+    groups = {name:[] for name in trials}
     families = episode_families(config)
     for split in splits:
         cfg = replace(config,split=split)
         for index in range(cases):
             seed, family = seed_start+index, families[index%len(families)]
             prototype = create_episode(cfg,seed,family)
-            result = run_trial(prototype,policy_factory(),options,visual)
-            actual = prototype.config
-            backend_caps = prototype.backend_caps() if hasattr(prototype,"backend_caps") else {}
-            records.append({"protocol":PROTOCOL,"case_id":f"{cfg.backend}:{split}:{family}:{seed}:h{cfg.hidden}",
-                "scenario_digest":prototype.fingerprint,"split":split,"task":family,"seed":seed,
-                "trial_episodes":options.episodes,"budget_caps":{
-                    "actions":actual.action_budget*options.episodes,"gradients":actual.gradient_budget*options.episodes,
-                    "examples":actual.example_budget*options.episodes,"labels":actual.label_budget*options.episodes,
-                    **{"backend/"+k:v*(1 if k in ("context_tokens","dataset_tokens") else options.episodes) for k,v in backend_caps.items()}},
-                "initialization_usage":getattr(prototype,"initialization_usage",{}), **result})
-    return {"protocol":PROTOCOL,"meta_env":asdict(config),"trial":asdict(options),"records":records}
+            for name,options in trials.items():
+                records=groups[name]
+                result = run_trial(prototype,policy_factory(),options,visual)
+                actual = prototype.config
+                backend_caps = prototype.backend_caps() if hasattr(prototype,"backend_caps") else {}
+                identity = {}
+                if actual.backend in ("llm_student", "harness", "continual_harness"):
+                    stages = prototype.stages if actual.backend == "continual_harness" else [prototype]
+                    payload = json.dumps([asdict(s.task) for s in stages], sort_keys=True).encode()
+                    identity = {"task_digest": hashlib.sha256(payload).hexdigest(),
+                                "student_digest": prototype.engine.fingerprint}
+                records.append({"protocol":PROTOCOL,"case_id":f"{cfg.backend}:{split}:{family}:{seed}:h{cfg.hidden}",
+                    **identity,
+                    "scenario_digest":prototype.fingerprint,"split":split,"task":family,"seed":seed,
+                    "trial_episodes":options.episodes,"budget_caps":{
+                        "actions":actual.action_budget*options.episodes,"gradients":actual.gradient_budget*options.episodes,
+                        "examples":actual.example_budget*options.episodes,"labels":actual.label_budget*options.episodes,
+                        **{"backend/"+k:v*(1 if k in ("context_tokens","dataset_tokens") else options.episodes) for k,v in backend_caps.items()}},
+                    "initialization_usage":getattr(prototype,"initialization_usage",{}) if name=="reference" else {}, **result})
+    return {name:{"protocol":PROTOCOL,"meta_env":asdict(config),"trial":asdict(options),"records":groups[name]}
+            for name,options in trials.items()}
 
 
 def run_cells(config,options,policy_factory,cells,cases=8,splits=("validation",),seed_start=1000000,visual=False):
@@ -102,7 +125,8 @@ def compare(left,right):
     differences={k:[] for k in ("meta_return","weighted_query_auc","last_query_score","adaptation_gain")}
     if all("weighted_retention_penalty" in r for r in (*left,*right)):
         differences["weighted_retention_penalty"] = []
-    for metric in ("last_query_exact_match","weighted_exact_match_auc","last_mean_forgetting","last_backward_transfer","last_task_coverage"):
+    for metric in ("last_direct_score","last_direct_gain","last_direct_exact_match",
+                   "last_two_hop_score","last_two_hop_gain","last_two_hop_exact_match","last_query_exact_match","weighted_exact_match_auc","last_mean_forgetting","last_backward_transfer","last_task_coverage"):
         present = [metric in r for r in (*left,*right)]
         if any(present):
             differences[metric] = []
@@ -174,6 +198,14 @@ def write_run(report, output):
     balanced = scorecard(report["records"], episode_families(MetaConfig(**report["meta_env"])),
                          [c["name"] for c in report.get("evaluation_cells", [])])
     (path/"scorecard.json").write_text(json.dumps(balanced, indent=2)+"\n")
+    faults = {}
+    for row in report["records"]:
+        repair = row["episodes"][-1].get("repair")
+        if repair:
+            faults.setdefault(repair["fault"], []).append(row)
+    if faults:
+        by_fault = {fault:scorecard(rows) for fault,rows in faults.items()}
+        (path/"repair_scorecards.json").write_text(json.dumps(by_fault,indent=2)+"\n")
     for axis in ("budget", "noise"):
         key = axis+"_profile"
         profiles = sorted({r[key] for r in report["records"] if key in r})

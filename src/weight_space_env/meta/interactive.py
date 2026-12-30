@@ -1,6 +1,7 @@
 """On-policy language trajectories, separate prompt/response replay and GRPO loss."""
 from dataclasses import dataclass
 import inspect
+import json
 import math
 import time
 
@@ -14,6 +15,8 @@ class Response:
     prompt: dict
     completion: torch.Tensor
     old_logps: torch.Tensor
+    temperature: float = 1.
+    choices: tuple[int,...] = ()
 
 
 def _base(model):
@@ -40,17 +43,57 @@ def replay_inputs(response, device):
     return result
 
 
+def menu_distribution(model, prompt, choices, temperature, device):
+    """Categorical policy over the first token that distinguishes legal actions."""
+    inputs={k:v.to(device) for k,v in prompt.items()}
+    if "logits_to_keep" in inspect.signature(_base(model).forward).parameters:
+        inputs["logits_to_keep"]=1
+    logits=model(**inputs,use_cache=False).logits[0,-1,list(choices)].float()
+    return (logits/temperature).log_softmax(-1)
+
+
+def menu_prefix(encoded, tokenizer, actions):
+    texts=[json.dumps({"action":a,"memory":""},separators=(",",":")) for a in actions]
+    ids=[tokenizer.encode(t,add_special_tokens=False) for t in texts]
+    for i,choices in enumerate(zip(*ids)):
+        if len(set(choices))>1:
+            break
+    else:
+        raise ValueError("Menu actions have no distinct token")
+    if len(set(choices))!=len(actions):
+        raise ValueError("Action menu requires unique tokens at the first differing position")
+    prefix=torch.tensor([ids[0][:i]],dtype=torch.long)
+    prompt=torch.cat((encoded["input_ids"].cpu(),prefix),dim=1)
+    return texts,{"input_ids":prompt,"attention_mask":torch.ones_like(prompt)},choices
+
+
+def scale_menu(obs):
+    if obs.get("kind")!="adaptive_optimizer_search" or len(obs["candidates"])>3:
+        raise ValueError("scale_menu requires three-action optimizer search")
+    if "commit" in obs["actions"]["allowed"]:
+        return [{"op":"commit","id":r["id"]} for r in obs["candidates"]]
+    if "probe_rate" not in obs["actions"]:
+        raise ValueError("scale_menu requires search_init_scales")
+    used={r["rate"] for r in obs["candidates"] if r["method"]=="rms"}
+    return [{"op":"propose","method":"rms","rate":r} for r in (800,1600,2400) if r not in used]
+
+
 def token_logps(model, response, device):
     """Only assistant tokens are labels. Feedback/memory in prompts has no loss.
 
     Recent Qwen/GPT2 implementations support logits_to_keep, avoiding the huge
     [prompt_length,vocabulary] logits allocation during replay.
     """
+    if response.choices:
+        logps=menu_distribution(model,response.prompt,response.choices,response.temperature,device)
+        return logps[response.choices.index(response.completion.item())].view(1)
     inputs = replay_inputs(response, device)
     n = response.completion.numel()
     if "logits_to_keep" in inspect.signature(_base(model).forward).parameters:
         inputs["logits_to_keep"] = n+1
     logits = model(**inputs).logits[:, -(n+1):-1].float()
+    if response.temperature != 1.:
+        logits = logits / response.temperature
     labels = response.completion.to(device).view(1, -1, 1)
     return (logits.gather(-1, labels).squeeze(-1)-logits.logsumexp(-1)).squeeze(0)
 
@@ -61,6 +104,7 @@ class LanguageSampler:
         self.sample = sample
         self.autocast = autocast
         self.record_logps = sample if record_logps is None else record_logps
+        self.defer_logps = False
         self.responses = []
         self.usage = dict(calls=0, prompt_tokens=0, completion_tokens=0, seconds=0., truncated=0)
 
@@ -80,8 +124,26 @@ class LanguageSampler:
             raise ValueError("Interactive context exceeds max_prompt_tokens; reduce model/support/pool/memory sizes")
         tokenizer = getattr(self.processor, "tokenizer", self.processor)
         # Fresh config prevents hidden top-k/repetition penalties from the base
-        # model card. Stochastic training is exactly temperature=1, full softmax.
-        generation = GenerationConfig(do_sample=self.sample, top_k=0, top_p=1., temperature=1.,
+        # model card. Replay the same full-softmax distribution, including temperature.
+        temperature = self.config.get("temperature",1.) if self.sample else 1.
+        if self.config.get("scale_menu",False):
+            if images:
+                raise ValueError("scale_menu is text-only")
+            texts,prompt,choices=menu_prefix(encoded,tokenizer,scale_menu(observation))
+            if prompt["input_ids"].shape[-1]>self.config.get("max_prompt_tokens",4096):
+                raise ValueError("Menu prefix exceeds context budget")
+            with self.autocast() if self.autocast else nullcontext():
+                logps=menu_distribution(self.model,prompt,choices,temperature,self.device)
+            index=int(torch.multinomial(logps.exp(),1).item() if self.sample else logps.argmax().item())
+            if self.record_logps:
+                self.responses.append(Response(prompt,torch.tensor([choices[index]]),
+                                               logps[index:index+1].cpu(),temperature,choices))
+            self.usage["calls"]+=1
+            self.usage["prompt_tokens"]+=prompt["input_ids"].shape[-1]
+            self.usage["completion_tokens"]+=1
+            self.usage["seconds"]+=time.perf_counter()-started
+            return texts[index]
+        generation = GenerationConfig(do_sample=self.sample, top_k=0, top_p=1., temperature=temperature,
             repetition_penalty=1., max_new_tokens=self.config.get("max_completion_length", 192),
             pad_token_id=tokenizer.pad_token_id, eos_token_id=tokenizer.eos_token_id,
             bos_token_id=tokenizer.bos_token_id, use_cache=True)
@@ -91,8 +153,9 @@ class LanguageSampler:
             completion = output[0, inputs["input_ids"].shape[-1]:].detach().cpu()
             if self.record_logps:
                 response = Response({k:v.detach().cpu() if isinstance(v, torch.Tensor) else v for k,v in encoded.items()},
-                                    completion, torch.empty(0))
-                response.old_logps = token_logps(self.model, response, self.device).detach().cpu()
+                                    completion, torch.empty(0), temperature)
+                if not self.defer_logps:
+                    response.old_logps = token_logps(self.model, response, self.device).detach().cpu()
                 self.responses.append(response)
         self.usage["calls"] += 1
         self.usage["prompt_tokens"] += inputs["input_ids"].shape[-1]
@@ -107,11 +170,14 @@ def relative_advantages(returns, standardize=False, std_floor=1e-4):
     values = torch.as_tensor(returns, dtype=torch.float32)
     if values.numel()<2 or not torch.isfinite(values).all():
         raise ValueError("Need at least two finite group returns")
-    result = values-values.mean()
+    # Center around an observed value first: identical float32 targets can
+    # otherwise acquire nonzero advantages through rounding in a reduction.
+    shifted = values-values[0]
+    result = shifted-shifted.mean()
     if standardize:
         if not math.isfinite(std_floor) or std_floor <= 0:
             raise ValueError("Advantage standard deviation floor must be positive")
-        result = result/values.std(unbiased=False).clamp_min(std_floor)
+        result = result/shifted.std(unbiased=False).clamp_min(std_floor)
     return result
 
 

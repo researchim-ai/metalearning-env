@@ -16,10 +16,10 @@ def config():
 
 def test_applicable_variants_never_enable_disabled_features():
     cfg=MetaConfig(backend='harness',backend_options={'enable_training':True,'checkpoint_slots':2})
-    assert set(variants(cfg,TrialConfig()))=={'no_text_memory','frozen_feedback','no_checkpoints','harness_only','weights_only','no_adaptation','no_train_selection'}
+    assert set(variants(cfg,TrialConfig()))=={'no_handoff','no_text_memory','frozen_feedback','no_checkpoints','harness_only','weights_only','no_adaptation','no_train_selection'}
     options=TrialConfig(memory_mode='none',feedback_mode='frozen',checkpoint_mode='disabled',adaptation_mode='neither')
     assert variants(cfg,options)=={}
-    assert set(variants(config(),TrialConfig()))=={'no_text_memory','no_storage','no_memory_channels'}
+    assert set(variants(config(),TrialConfig()))=={'no_handoff','no_text_memory','no_storage','no_memory_channels'}
 
 
 def test_memory_suite_balanced_direction_and_identical_cells(tmp_path):

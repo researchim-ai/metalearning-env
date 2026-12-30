@@ -1,10 +1,52 @@
-# weight-space-env — episodic meta-learning
+# metalearning-env
+
+После установки через `pip install -e '.[llm]'` используйте `metalearning-env catalog`.
+Существующие импорты `weight_space_env` и команды `wse-*` сохранены.
+
+## Перенос одного контроллера между student-моделями
+
+Для проверки обученного адаптера на исходной Qwen3-0.6B, Qwen3-1.7B
+и SmolLM2-360M запустите из корня проекта
+
+```bash
+metalearning-env trial \
+  --config configs/qwen35_4b_selection_teacher_meta_2x3090.json \
+  --adapter runs/selection-grpo \
+  --student-suite configs/student_targets.json \
+  --references noop harness_source harness_joint \
+  --cells --cases 8 --splits test_id test_ood \
+  --output-dir runs/selection-transfer
+```
+
+Для проверки без адаптера можно убрать `--adapter runs/selection-grpo` и указать
+отдельный каталог результатов. При этом контроллером будет исходная LLM.
+Для прогона без LLM-контроллера укажите `--baseline harness_joint`
+вместо адаптера и оставьте в `--references` только `noop harness_source`.
+Контроллер загружается один раз, student-модели сменяют друг друга на одной GPU.
+Для QLoRA установите также зависимости `.[qlora]`.
+
+В `students.json` для каждой модели есть парные разности «кандидат минус
+базовая стратегия» по split с интервалами. Смотрите на `meta_return` с учётом
+расходов, `weighted_utility_gain` до штрафов, число недопустимых действий
+и расход градиентных шагов. В подкаталогах каждой модели сохранены полные
+результаты по стратегиям. Для проверки переноса сравнивайте преимущество
+контроллера над одной и той же стратегией внутри каждой модели.
+Разные токенизаторы могут менять фактическую стоимость одинаковых примеров.
+
+Поддерживаются отдельные `harness`, `continual_harness` и `llm_student`.
+Каждая запись в JSON задаёт `model`, при необходимости `revision` и
+`target_modules`. Остальные параметры берутся из исходного конфига.
+Сверяются хеши всех разделов задач, порядок этапов и лимиты. Внутри модели
+дополнительно сверяется исходное состояние student. Метка `source` обозначает
+модель из конфига. Само присутствие другой модели в списке не доказывает,
+что она не встречалась при обучении контроллера. Для такого вывода нужна
+история обучения адаптера.
 
 Среда для обучения LLM выбирать **способ адаптации маленькой модели к новой задаче**: по нескольким примерам подобрать обучение, запросить дополнительные метки, исправить веса или остановиться. Исходный Weight-Space Programming сохранён как один из backend-режимов.
 
-## Общий meta-env: 22 семейства и смесь механизмов адаптации
+## Семейства задач и механизмы адаптации
 
-Теперь доступны четыре рабочих backend: `supervised` (4 семейства MLP), `llm_student` (4 семейства настоящего inner LoRA), `policy_repair` (reach/stabilize) и новый `agent` (12 семейств активных экспериментов). Backend `mixture` объединяет их для одного LLM-контроллера. Это число встроенных синтетических семейств, не заявление о максимальном покрытии отрасли или уже обученном переносе.
+Среда объединяет `supervised`, `llm_student`, `policy_repair`, `agent`, `stream_memory`, `harness` и `continual_harness` через `mixture`. Три текстовых backend используют общие семейства задач и разные механизмы адаптации.
 
 Каталог без загрузки моделей:
 
@@ -275,11 +317,11 @@ LLM выдаёт отдельный ответ после каждого feedbac
 
 При `trial.objective="last"` reward использует query improvement последней попытки минус затраты **всех** попыток. Раннее исследование может окупиться поздним результатом, но не бесплатно. Есть uniform/late objectives. В отчёт входят learning curve и W-AUC с линейными весами 1,2,… и upper bound score=1.
 
-Trainer семплирует при temperature=1, top-p=1, top-k=0. После сбора группы выполняется один update: returns центрируются внутри группы, clipping по умолчанию 0.2/0.28. Prediction targets — только assistant completions; support/feedback — условия, не labels. Каждая trajectory имеет одинаковый вес независимо от длины. Группы с одинаковыми returns пропускают optimizer step и отмечаются `zero_advantage_group`; это не считается обучением. `policy_objective="cispo"` вместо PPO clipping использует stop-gradient truncated importance weights. Это отдельная ablation, не заявление о лучшем качестве.
+По умолчанию trainer семплирует при temperature=1, top-p=1, top-k=0. После сбора группы выполняется один update: returns центрируются внутри группы, clipping по умолчанию 0.2/0.28. Prediction targets — только assistant completions; support/feedback — условия, не labels. Каждая trajectory имеет одинаковый вес независимо от длины. Группы с одинаковыми returns пропускают optimizer step и отмечаются `zero_advantage_group`; это не считается обучением. `policy_objective="cispo"` вместо PPO clipping использует stop-gradient truncated importance weights. Это отдельная ablation, не заявление о лучшем качестве.
 
 Interactive trainer реализован на PyTorch/Accelerate с отдельным replay каждого ответа; прежний TRL plan-level trainer сохраняется как baseline. Текстовые и multimodal input tensors воспроизводятся при расчёте log probabilities; image tokens остаются частью условий.
 
-Для 2×3090 используется последовательный replay с microbatch 1 и `logits_to_keep`, где модель поддерживает этот аргумент. В GPU одновременно один replay graph; rollout buffers хранятся на CPU. По умолчанию beta=0, опциональный KL-reference получается отключением LoRA без второй копии 4B модели. Сохраняются только adapter, optimizer и RNG каждого rank. DDP синхронизируется на последнем backward каждого rank, включая разные длины trajectories. Логи содержат реальные optimizer steps, токены, calls, invalid/truncated responses, learning metrics и CUDA peak allocation. VRAM/скорость Qwen-4B на пользовательских GPU ещё не измерены.
+Для 2×3090 используется последовательный replay с microbatch 1 и `logits_to_keep`, где модель поддерживает этот аргумент. В GPU одновременно один replay graph; rollout buffers хранятся на CPU. По умолчанию beta=0, опциональный KL-reference получается отключением LoRA без второй копии 4B модели. Сохраняются только adapter, optimizer и RNG каждого rank. DDP синхронизируется на последнем backward каждого rank, включая разные длины trajectories. Логи содержат реальные optimizer steps, токены, calls, invalid/truncated responses, learning metrics и CUDA peak allocation. Замеры для Qwen3.5-4B приведены в разделе про отбор групп GRPO.
 
 ### Запуск и проверки
 
@@ -1413,3 +1455,827 @@ python -m weight_space_env.meta.cli trial \
 SFT теперь также применяет train_selection_mode; в all_support teacher не
 демонстрирует выбор подмножеств. Ревизия harness обновлена для инвалидации
 старых runtime-зависимых кешей. Результаты обучения Qwen ещё не измерены.
+
+### Проверка переноса опыта между попытками
+
+В конфиге `configs/qwen35_4b_handoff_meta_2x3090.json` одна задача решается дважды.
+Ученик начинает каждую попытку с исходных весов. Контроллер переносит текстовую
+заметку. Вариант `no_handoff` очищает только эту заметку на границе попыток,
+сохраняя рабочую память внутри попытки. Вариант `no_text_memory` отключает
+оба вида текстовой памяти. Для отдельного запуска доступен параметр
+`--memory-mode within_attempt`. В парной проверке инструкция контроллеру
+одинакова в обеих ветках, очистка происходит без предупреждения.
+
+В интерактивных GRPO и CISPO поле верхнего уровня
+`credit_assignment=attempt_return_to_go` задаёт для попытки t сумму наград
+от t до конца. Вклад каждой попытки равен её весу, умноженному на разность
+utility и штрафа за забывание, за вычетом полной взвешенной стоимости попытки.
+При objective=last ранние попытки оплачивают свои расходы и получают сигнал
+от финального качества. В каждой позиции попытки отдельно вычисляются
+относительные преимущества по группе кандидатов. Внутри попытки они общие.
+Режим по умолчанию `trajectory` назначает всем ответам общий результат.
+Режим нельзя переключать при resume. Для сравнения двух методов запустите
+два новых RL-прогона от одного SFT-адаптера с одинаковыми seeds и разными
+каталогами вывода. Меняйте только credit_assignment и каталог вывода.
+
+```bash
+WSE_CONFIG=configs/qwen35_4b_handoff_meta_2x3090.json \
+  bash scripts/train_student_3090.sh --stage sft --max-steps 100 --output-dir runs/handoff-sft
+WSE_CONFIG=configs/qwen35_4b_handoff_meta_2x3090.json \
+  bash scripts/train_student_3090.sh --adapter runs/handoff-sft --output-dir runs/handoff-grpo
+metalearning-env trial --config configs/qwen35_4b_handoff_meta_2x3090.json \
+  --adapter runs/handoff-grpo --cells --cases 8 --splits test_id test_ood \
+  --ablation-suite --ablations no_handoff no_text_memory frozen_feedback \
+  --output-dir runs/handoff-eval
+```
+
+В `suite.json` раздел `comparisons.no_handoff.handoff_by_split` содержит средние
+парные разности по задачам для каждой попытки. Из результата с памятью вычитается
+результат с очисткой. Сначала проверьте `first_attempt_reply_mismatches`.
+Ненулевое значение означает, что ветки расходились ещё до вмешательства.
+Оценка отражает эффект очистки заметки у фиксированной политики. Она не доказывает
+полезность каждого записанного факта. В `episodes.jsonl` поля `reward_by_attempt`
+и `return_to_go` формируются после завершения всех попыток и недоступны агенту.
+
+### Inner RL — обучение отдельной политики
+
+В `inner_rl` контроллер обучает на CPU softmax-политику контекстного бандита.
+В каждом контексте лучшее действие приносит единицу с вероятностью 0.9,
+остальные с вероятностью 0.1. Student получает один бинарный исход за пример.
+REINFORCE использует базовую линию 0.5 и поправку на выборку из смеси
+текущей политики и равномерного исследования. Контроллер видит агрегаты
+по обучению и среднюю ожидаемую награду на feedback. Скрытая оценка на новых
+контекстах вычисляется после всех попыток. В test_ood масштаб каждой второй
+координаты увеличен в 1.6 раза. Такой сдвиг не обязательно усложняет задачу.
+
+В linear_bandit и quadratic_bandit нужная группа признаков известна.
+В hidden_bandit она выбирается случайно и скрыта. Фиксированный
+multitask_baseline в этом случае обновляет обе группы. Контроллер может
+ограничить обновление выбранной группой, не стирая уже обученные веса другой.
+
+```json
+{"action":{"op":"train","steps":8,"batch_size":16,"lr":2.0,"epsilon":0.1,"features":"both"},"memory":"Compare feedback before the next update."}
+```
+
+Доступны также reset и stop. Reset сохраняет расход и позицию генератора
+выборок. За одну попытку конфиг допускает 32 обновления и 512 взаимодействий.
+Каждая следующая попытка стартует с нулевых весов и того же потока случайных
+чисел. Для запуска с активированной виртуальной средой используйте
+
+```bash
+metalearning-env trial --config configs/qwen35_4b_inner_rl_lora_2x3090.json \
+  --baseline multitask_baseline --cases 96 --splits test_id test_ood --output-dir runs/inner-fixed
+WSE_CONFIG=configs/qwen35_4b_inner_rl_lora_2x3090.json \
+  bash scripts/train_3090.sh --stage sft --output-dir runs/inner-sft
+WSE_CONFIG=configs/qwen35_4b_inner_rl_lora_2x3090.json \
+  bash scripts/train_3090.sh --adapter runs/inner-sft --output-dir runs/inner-grpo
+```
+
+Для смеси указывайте семейства с префиксом `inner_rl/`. Обе GPU используются
+для внешнего контроллера. Измерять эффект метаобучения следует сравнением
+обученного контроллера с multitask_baseline на тех же задачах и бюджетах.
+
+### Конструирование оптимизатора для MLP
+
+В supervised включите `backend_options.optimizer_rules=true`. Контроллер
+может на каждом действии train изменить порядок преобразований градиента,
+их параметры, learning rate, группу весов и выбранные support-примеры.
+
+```json
+{"action":{"op":"train","steps":4,"optimizer":"rule","lr":0.03,"rule":[{"op":"clip","norm":1.0},{"op":"rms","beta":0.95},{"op":"momentum","beta":0.8}]},"memory":""}
+```
+
+От одной до пяти разных операций исполняются слева направо. Перед ними
+добавляется weight decay и применяется маска обучаемых весов. Доступны clip,
+sign, normalize, momentum и rms. Последние две операции используют экспоненциальные
+средние с коррекцией смещения. По умолчанию rms вычисляет статистику своего входа.
+При `"source":"gradient"` статистика берётся с исходного градиента после
+начального clip, если он стоит первым. Для обычного Adam на всех параметрах
+соберите clip с norm=1, momentum с beta=0.9, rms с beta=0.999 и source=gradient.
+
+Статистика хранится по операциям и координатам, сохраняется при перестановке
+операций и приостанавливается для замороженных весов. У встроенного Adam
+своя память. Reset очищает оба состояния. В diagnostics видны нормы последнего
+градиента и фактического изменения весов. Список операций ограничен,
+пользовательский код не исполняется.
+
+```bash
+export WSE_CONFIG=configs/qwen35_4b_optimizer_rules_lora_2x3090.json
+for opt in sgd adam rms_momentum; do
+  metalearning-env trial --config "$WSE_CONFIG" --baseline "$opt" \
+    --cases 64 --splits test_id test_ood --output-dir "runs/optimizer-check/$opt"
+done
+bash scripts/train_3090.sh --stage sft --output-dir runs/optimizer-sft
+bash scripts/train_3090.sh --adapter runs/optimizer-sft --output-dir runs/optimizer-grpo
+```
+
+Для трёх фиксированных стратегий используется lr=0.03 без отдельного подбора.
+SFT teacher выбирает демонстрацию из нескольких планов по публичному feedback
+на клонах. Этот офлайн-перебор расходует дополнительные вычисления при генерации
+демонстраций. При оценке контроллер сам выбирает действия в рамках бюджета.
+
+### Student Repair и Experiment Lab
+
+Backend `repair_lab` предварительно обучает MLP на отдельном pool с помощью
+Adam. Подготовка учитывается в initialization_usage. При fault=random среда
+выбирает чистую модель, шум в скрытом слое, шум в выходном слое или инверсию
+знака выходного слоя вместе со смещением. Для контролируемой проверки задайте
+clean, body_noise, head_noise или head_flip. Контроллер видит выданные веса,
+support и оценки feedback. Исходные чистые веса, pool и тип вмешательства
+ему недоступны. Reset возвращает выданную модель и очищает оптимизатор.
+
+`{"op":"checkpoint","slot":0}` сохраняет модель и состояние оптимизатора.
+`{"op":"restore","slot":0}` восстанавливает их без возврата потраченных
+действий, шагов или примеров. Слоты доступны внутри одной попытки. Их можно
+перезаписывать. При frozen_feedback сохранённые оценки также заморожены.
+
+Фиксированная стратегия multitask_baseline делит бюджет между обучением
+выходного слоя и всей сети от одной начальной точки, затем выбирает по feedback
+между этими результатами и исходным состоянием. При отключении checkpoints она
+обучает всю сеть за один вызов. Это сравнение двух стратегий при одинаковых
+лимитах. Для отдельного сравнения с Adam используйте --baseline adam.
+
+```bash
+export WSE_CONFIG=configs/qwen35_4b_repair_lab_lora_2x3090.json
+metalearning-env trial --config "$WSE_CONFIG" --baseline multitask_baseline \
+  --cases 64 --splits test_id test_ood --ablation-suite \
+  --ablations no_checkpoints frozen_feedback --output-dir runs/repair-check/lab
+bash scripts/train_3090.sh --stage sft --output-dir runs/repair-sft
+bash scripts/train_3090.sh --adapter runs/repair-sft --output-dir runs/repair-grpo
+```
+
+В repair_scorecards.json результаты сгруппированы по вмешательству и split.
+initial_damage равен оценке чистой модели минус оценка выданной модели,
+last_repair_gap — оценке чистой модели минус результат последней попытки.
+Отрицательные значения допустимы. В clean проверяйте, не ухудшает ли агент
+исправную модель. Семейства repair_lab используют те же генераторы задач,
+что и supervised, поэтому в family-transfer они входят в общие группы.
+
+### Knowledge Compilation — ответы без документа после адаптации
+
+Для `llm_student` параметр `backend_options.closed_book=true` разрешает
+контроллеру читать документ, создавать примеры и задавать тренировочный
+контекст. При feedback и финальной проверке student получает только вопрос.
+Экспортированный adaptation.json содержит пустые context, dataset и selected_ids.
+Журналы обучения и ответы контроллера могут содержать исходные факты.
+
+В `knowledge_chain` документ задаёт соответствия «владелец → ящик» и
+«ящик → код». В support и pool спрашивают только коды ящиков. В feedback
+и query чередуются прямые вопросы о ящиках и вопросы о кодах по владельцам.
+В test_ood формулировки отличаются. Нужны минимум две цепочки и два
+query-примера. Параметр fact_count здесь задаёт число цепочек.
+
+`atomic_synthesis` создаёт примеры для двух отдельных связей.
+`source_synthesis` составляет готовые пары «владелец → код» и «ящик → код».
+Второй вариант допускает запоминание готовых ответов. Разница между ними
+помогает оценить пользу предварительного связывания фактов. Количество
+примеров совпадает, фактическое число токенов может отличаться. На обычном
+knowledge обе стратегии используют одинаковую генерацию. Смотрите отдельно
+last_direct_gain, last_two_hop_gain и соответствующие last_*_exact_match
+в scorecard.json. Gain измеряет изменение вероятностной оценки ответа.
+Для точности сгенерированных ответов нужен --exact-match.
+
+```bash
+export WSE_CONFIG=configs/qwen35_4b_knowledge_compilation_2x3090.json
+wse-student benchmark --config "$WSE_CONFIG" --split validation --cases 16 \
+  --baselines noop fewshot fixed_lora atomic_synthesis source_synthesis \
+  --exact-match --output-dir runs/compilation-validation
+bash scripts/train_student_3090.sh --stage sft --output-dir runs/compilation-sft
+bash scripts/train_student_3090.sh --adapter runs/compilation-sft --output-dir runs/compilation-grpo
+metalearning-env trial --config "$WSE_CONFIG" --adapter runs/compilation-grpo \
+  --exact-match --cases 32 --splits test_id test_ood --output-dir runs/compilation-eval
+```
+
+Контроль fewshot не обновляет веса и при closed_book должен давать нулевой
+прирост. Высокая оценка на двухшаговых вопросах сама по себе не доказывает
+способность модели строить рассуждение из двух шагов.
+
+### Дистилляция по ответам учителя
+
+В `llm_student` агент может запросить `{"op":"distill","ids":[0,1]}`.
+Учитель получает публичный документ и вопросы из пула без эталонных ответов.
+Среда добавляет сгенерированные ответы в выбранные примеры с `origin=teacher`.
+Это дистилляция по тексту ответа, без передачи логитов. Для обновления LoRA
+агент отдельно вызывает `train`. В режиме `closed_book` на проверке student
+отвечает без документа и подсказок учителя.
+
+Для каждого ещё не размеченного вопроса доступен один запрос к учителю.
+После него можно получить проверенный ответ через `label` и исключить
+ошибочную строку через `select`. Само получение метки сохраняет обе строки.
+Оба конфига дают четыре запроса к учителю по 0.0001 и четыре проверенные
+метки по 0.001 за эпизод. Это условные штрафы в награде.
+Если ответ пустой или набор превышает лимит, вся партия отклоняется,
+а попытка расходует бюджет. Сброс адаптера не возвращает бюджет.
+Клоны эпизода переиспользуют генерацию для одинаковых партий вопросов.
+В отчёте `teacher_calls` и `teacher_tokens` учитывают вопросы и токены
+каждой траектории, включая попадания в кеш.
+
+На GPU 0 работает контроллер Qwen3.5-4B с QLoRA. На GPU 1 по умолчанию
+Qwen3-0.6B служит и student, и учителем с исходным состоянием адаптера.
+Для отдельного учителя Qwen3-1.7B на GPU 1 выберите
+`configs/qwen35_4b_teacher_1b7_2x3090.json`. Этот вариант требует
+дополнительной видеопамяти. Пиковое потребление на 3090 пока не измерено.
+
+```bash
+export WSE_CONFIG=configs/qwen35_4b_distillation_2x3090.json
+wse-student benchmark --config "$WSE_CONFIG" --split validation --cases 16 \
+  --baselines noop fixed_lora active_lora distill_lora source_synthesis \
+  --exact-match --output-dir runs/distill-validation
+bash scripts/train_student_3090.sh --stage sft --output-dir runs/distill-sft
+bash scripts/train_student_3090.sh --adapter runs/distill-sft --output-dir runs/distill-grpo
+metalearning-env trial --config "$WSE_CONFIG" --adapter runs/distill-grpo \
+  --exact-match --cases 32 --splits test_id test_ood --output-dir runs/distill-eval
+```
+
+В этих конфигурациях `active_lora` и `distill_lora` берут одни и те же четыре
+вопроса с проверенными ответами и ответами учителя соответственно.
+Сравнивайте точность и изменение потерь отдельно от награды, поскольку цены
+различаются. Контроль `fixed_lora` обучается только на стартовых примерах.
+
+### Адаптивная программа обучения для knowledge_chain
+
+Включите `backend_options.curriculum=true` на процедурных задачах
+`knowledge_chain`. Число цепочек `fact_count` должно быть чётным и не меньше
+размеров feedback и query. В обоих наборах нужны хотя бы два вопроса.
+
+Контроллер видит среднюю ошибку по токенам ответа без EOS в
+`feedback.groups.direct.content_loss` и `feedback.groups.two_hop.content_loss`.
+Обе оценки получаются за тот же проход по feedback. Сами вопросы и ответы
+проверки скрыты. В `curriculum.practice_ids` лежат индексы двух групп
+упражнений из публичного документа. Действие `train` с полем `ids` позволяет
+выбирать примеры, смешивать группы и повторять трудные задания. Без явного
+выбора на старте обучение использует только support.
+
+- В группе `direct` есть отдельные пары «владелец → ящик» и «ящик → код».
+- В группе `two_hop` для других владельцев есть «владелец → ящик» и
+  «владелец → код». Вопросы feedback о владельцах относятся к этой группе.
+- Итоговые вопросы о владельцах относятся к первой группе. Готовых пар
+  «владелец → код» для неё в упражнениях нет. Агент может сам составить их
+  из документа через `synthesize`. Поэтому для оценки переноса без такой
+  подготовки нужно отдельно смотреть траектории или отключить синтез.
+
+В готовом конфиге на каждый эпизод приходится шесть обновлений LoRA.
+Контрольные стратегии проходят каждую группу трижды. `easy_first` начинает
+с трёх прямых упражнений подряд, `interleaved` чередует группы,
+а `weakest_first` выбирает группу с большей текущей ошибкой в пределах
+оставшейся квоты. Квота действует только для этих трёх стратегий.
+Контроллер свободно распределяет общий бюджет. Расходы на упражнения видны
+в `backend_usage.practice_direct_examples` и `practice_two_hop_examples`.
+
+```bash
+export WSE_CONFIG=configs/qwen35_4b_curriculum_2x3090.json
+wse-student benchmark --config "$WSE_CONFIG" --split validation --cases 16 \
+  --baselines interleaved easy_first weakest_first fixed_lora noop \
+  --exact-match --output-dir runs/curriculum-validation
+bash scripts/train_student_3090.sh --stage sft --output-dir runs/curriculum-sft
+bash scripts/train_student_3090.sh --adapter runs/curriculum-sft --output-dir runs/curriculum-grpo
+metalearning-env trial --config "$WSE_CONFIG" --adapter runs/curriculum-grpo \
+  --exact-match --cases 32 --splits test_id test_ood --output-dir runs/curriculum-eval
+```
+
+Сравните `last_two_hop_exact_match` и `last_direct_exact_match` по отдельности.
+Для проверки зависимости от обратной связи повторите оценку с
+`trial.feedback_mode="frozen"`. В этом режиме обе ошибки остаются начальными.
+
+### Поиск оптимизатора для LoRA и перенос между архитектурами
+
+В `llm_student` с `backend_options.optimizer_rules=true` контроллер может
+задать правило обработки градиента в каждом действии `train`.
+
+```json
+{"op":"train","steps":2,"optimizer":"rule","lr":0.0002,"rule":[
+  {"op":"rms","beta":0.99,"source":"gradient"},
+  {"op":"momentum","beta":0.9},
+  {"op":"sign"}
+]}
+```
+
+Доступны от одной до пяти разных операций из `clip`, `normalize`, `sign`,
+`momentum` и `rms`. Порядок задаёт агент. Сначала среда ограничивает
+глобальную норму градиента единицей и добавляет weight decay. Затем выполняет
+правило в FP32 на общем векторе градиентов адаптера, ограничивает RMS
+результата единицей и вычитает обновление с коэффициентом `lr`.
+Статистика хранится по операциям внутри попытки. Переход на AdamW или SGD
+и действие `reset` очищают её. Счётчик `backend_usage.rule_steps` показывает,
+сколько шагов было потрачено на правила. Нужны градиенты всех параметров
+адаптера на каждом шаге.
+
+Для быстрого старта `discover` перебирает девять правил при одном заданном
+learning rate. Все кандидаты и AdamW используют одинаковые стартовые примеры,
+число шагов и объём обучающих токенов. Критерий выбора — среднее относительное
+снижение content loss на feedback тренировочных задач. После выбора оставшиеся
+задачи train используются для сравнения с AdamW. Поиск не вызывает итоговую
+проверку query. Лучшее из девяти правил может уступить AdamW.
+
+```bash
+export WSE_CONFIG=configs/qwen35_4b_lora_discovery_2x3090.json
+wse-student discover --config "$WSE_CONFIG" --cases 12 --output-dir runs/rule-search
+metalearning-env trial --config "$WSE_CONFIG" --optimizer-rule runs/rule-search/rule.json \
+  --student-suite configs/student_targets.json --references fixed_lora rule_lora \
+  --splits test_id test_ood --cases 16 --exact-match --output-dir runs/rule-transfer
+```
+
+В `search.json` записаны все результаты, включая `audit_delta_vs_adamw`.
+Файл `rule.json` переносит операции и learning rate. Для каждого нового
+student статистика начинается с нуля. `fixed_lora` использует AdamW,
+`rule_lora` — стандартное правило clip → RMS → momentum. Обе контрольные
+стратегии используют lr 0.0002, как и поиск по умолчанию. При смене `--lr`
+в поиске учитывайте это различие в сравнении между студентами.
+
+Для обучения контроллера используйте созданный конфиг `warmstart.json`.
+Найденное правило участвует в отборе демонстраций по feedback наряду
+с другими стратегиями. При GRPO агент может менять правила между шагами.
+
+```bash
+export WSE_CONFIG=runs/rule-search/warmstart.json
+bash scripts/train_student_3090.sh --stage sft --output-dir runs/rule-sft
+bash scripts/train_student_3090.sh --adapter runs/rule-sft --output-dir runs/rule-grpo
+metalearning-env trial --config "$WSE_CONFIG" --adapter runs/rule-grpo \
+  --student-suite configs/student_targets.json --references fixed_lora rule_lora \
+  --splits test_id test_ood --cases 16 --exact-match --output-dir runs/controller-transfer
+```
+
+Конфиг размещает Qwen3.5-4B QLoRA на GPU 0 и student на GPU 1.
+При поиске и повторном запуске фиксированного правила контроллер не загружается.
+Студенты в проверке переноса загружаются последовательно.
+
+### Эволюция правил, выбор ранга LoRA и память экспериментов
+
+`wse-student discover` поддерживает несколько поколений и локальный SQLite-архив.
+Для первого запуска на двух 3090 можно проверить два ранга за два поколения.
+
+```bash
+export WSE_CONFIG=configs/qwen35_4b_lora_discovery_2x3090.json
+wse-student discover --config "$WSE_CONFIG" --cases 6 --generations 2 \
+  --ranks 4 8 --archive runs/research/history.sqlite --output-dir runs/research/round1
+wse-student discover --config "$WSE_CONFIG" --cases 12 --generations 3 \
+  --ranks 4 8 16 --archive runs/research/history.sqlite --output-dir runs/research/round2
+```
+
+Первое поколение оценивает девять стандартных правил. Можно дополнительно
+указать один или несколько файлов через `--seed-rule path/to/rule.json`.
+Архив возвращает до трёх дополнительных правил из последних 16 совместимых
+запусков. Все правила проходят новую оценку с текущим `--lr`. Прошлые
+оценки не участвуют в отборе. Архив исключает повторное использование
+идентификаторов задач, включая отложенные задачи предыдущих запусков.
+Для внешнего JSONL нужны уникальные task_id и достаточный запас задач train.
+При смене датасета с повторяющимися идентификаторами используйте отдельный архив.
+
+Каждое следующее поколение добавляет шесть разных мутаций трёх лучших
+правил. Поиск меняет порядок операций, заменяет, добавляет и удаляет их.
+Оценки родителей и AdamW на тех же задачах повторно используются внутри
+одного поиска. У каждой мутации в `search.json` записаны родитель и тип
+изменения. Без дополнительных флагов сохраняется режим одного поколения.
+
+Ранги проверяются последовательно при постоянном отношении alpha/rank.
+Выбор ранга и правила основан на среднем относительном снижении ошибки
+на feedback для задач fit. Только после выбора победителя выполняется
+сравнение с AdamW того же ранга на отдельных задачах audit из train.
+Положительная `audit_delta_vs_adamw` означает преимущество на этой проверке.
+Одинаковое число шагов и токенов не гарантирует равных затрат времени
+и памяти при разных рангах. В `total_gradient_steps` включены все ранги,
+контрольные запуски AdamW и проверка audit. Планируйте бюджет с учётом
+всех этих запусков.
+
+Для переноса используйте именно `warmstart.json` выбранного раунда.
+Он содержит подобранные rank и alpha для student, а также правило для
+подготовки демонстраций SFT. В `rule.json` хранятся только операции и lr.
+
+```bash
+export WSE_CONFIG=runs/research/round2/warmstart.json
+metalearning-env trial --config "$WSE_CONFIG" --optimizer-rule runs/research/round2/rule.json \
+  --student-suite configs/student_targets.json --references fixed_lora rule_lora \
+  --splits test_id test_ood --cases 16 --exact-match --output-dir runs/research/transfer
+```
+
+Для обучения контроллера используйте этот же WSE_CONFIG в командах SFT
+и GRPO из предыдущего раздела. Архив обслуживает внешний поиск. Сам
+контроллер получает выбранное правило через отбор демонстраций SFT.
+
+### Исследовательский агент для LoRA
+
+В `configs/qwen35_4b_research_agent_2x3090.json` контроллер решает, когда
+сравнивать правила, какую ветку обучения продолжать и какие измерения сохранять.
+Гипотеза состоит из правила и прогноза победителя. Пример действий в одной попытке
+
+```jsonl
+{"op":"recall"}
+{"op":"experiment","prediction":"rule","lr":0.0002,"steps":2,"rule":[{"op":"rms","beta":0.99},{"op":"momentum","beta":0.8}]}
+{"op":"adopt","arm":"rule","publish":true}
+```
+
+- `recall` доступен один раз за попытку. Он возвращает до трёх записей.
+  Приоритет получают предыдущие попытки этой траектории, затем последние
+  записи train для того же семейства. Внешние записи с тем же task_id исключены.
+  Признак `same_student` позволяет отличить опыт на другой модели.
+- `experiment` запускает AdamW и предложенное правило на выбранных примерах
+  с одинаковых текущих весов, с нулевой статистикой оптимизатора и общим lr.
+  Два шага на ветку расходуют четыре градиентных шага. Среда заранее проверяет
+  лимиты на обе ветки и учитывает обучающие токены, примеры и проверки feedback.
+  Веса основной модели остаются прежними. В `research.pending.losses` видны
+  ошибки двух веток. Положительное `delta_ppm` означает меньшую ошибку правила.
+  Разность ошибок делится на максимум из 0.1 и ошибки до опыта и умножается
+  на миллион. Оценка округляется до целого.
+- `adopt` переносит веса и статистику выбранной ветки без повторного обучения.
+  Можно выбрать `adamw` или `rule`. Новый успешный опыт заменяет предыдущую
+  пару, а успешные `train`, `context` и `reset` удаляют её.
+- При `publish=true` среда сохраняет измерение, включая отрицательный результат.
+  Контроллер не задаёт величину эффекта. Прогноз учитывается в статистике.
+  Награда зависит от скрытой проверки, сохранения старых навыков и расходов.
+  Отдельного бонуса за количество экспериментов или публикаций нет.
+
+Память контроллера хранит до 64 записей. Она отделена от SQLite-архива
+внешнего эволюционного поиска. Внутри траектории следующая попытка может
+использовать опубликованное измерение при режиме памяти learned или summary.
+Все траектории одного обновления GRPO получают общий исходный снимок.
+Только после сбора всего пакета в память добавляются уникальные записи train.
+При проверке test и validation локальные записи исчезают вместе с траекторией.
+В память не попадают query, тексты примеров, приватные ответы и веса.
+
+Для офлайн-проверки на CPU с крошечной моделью запустите
+
+```bash
+.venv/bin/python examples/smoke_student.py --research --output-dir runs/research-offline
+```
+
+Тест включает SFT, обновление GRPO со сценарными ответами, возобновление
+из чекпойнта и отдельный прогон со свободной генерацией. Он проверяет
+работу обучения и памяти. Качество самой политики измеряйте отдельно.
+
+Для двух 3090 сначала можно собрать начальные измерения на train с помощью
+сценарной стратегии `research_lora`. Она проверяет одно правило и использует
+результат в следующей попытке. Этот шаг необязателен. Чтобы начать с пустой
+памяти, оставьте исходный WSE_CONFIG перед запуском SFT.
+
+```bash
+export WSE_CONFIG=configs/qwen35_4b_research_agent_2x3090.json
+metalearning-env trial --config "$WSE_CONFIG" --baseline research_lora \
+  --splits train --cases 8 --seed-start 3000000 --output-dir runs/research-seed
+export WSE_CONFIG=runs/research-seed/research_config.json
+bash scripts/train_student_3090.sh --stage sft --output-dir runs/research-sft
+bash scripts/train_student_3090.sh --adapter runs/research-sft --output-dir runs/research-grpo
+metalearning-env trial --config runs/research-grpo/research_config.json \
+  --adapter runs/research-grpo --splits test_id test_ood --cases 16 --exact-match \
+  --ablation-suite --ablations no_storage frozen_feedback --output-dir runs/research-eval
+```
+
+Для возобновления GRPO оставьте исходный конфиг запуска и передайте
+`--resume` с путём к чекпойнту. Память восстанавливается из `interactive_state.pt`.
+Для оценки и новых запусков используйте сохранённый `research_config.json`.
+У обычной команды trial такой файл создаётся только для `--splits train`
+после завершения всех случаев.
+
+В отчётах `backend_usage` сравните `experiments`, `adoptions`, `publications`,
+`correct_predictions`, `prediction_ties` с итоговой точностью и расходами.
+Вариант `no_storage` отключает исследовательскую память, оставляя текстовый
+канал. `frozen_feedback` скрывает текущие результаты опытов и замораживает
+обратную связь. Для отдельной проверки без обоих каналов есть `no_memory_channels`.
+
+### Пилот на двух GPU и измерение пользы архива
+
+```bash
+.venv/bin/python scripts/research_pilot.py \
+  --config configs/qwen35_4b_research_agent_2x3090.json \
+  --output-dir runs/pilot-q35
+```
+
+Для меньшего контроллера используйте
+`configs/qwen25_1b5_research_agent_2x3090.json`. В обеих конфигурациях
+student — Qwen3-0.6B. Запускайте из корня проекта в новом каталоге результатов.
+Скрипт загружает недостающие веса через Transformers. Во время SFT Trainer
+видит обе карты, но использует для контроллера только GPU 0. GPU 1 остаётся
+под обновления student. Для QLoRA нужна зависимость bitsandbytes из группы
+`qlora`.
+
+Пилот сокращает эпизод до одной попытки с четырьмя действиями и четырьмя
+градиентными шагами student. По умолчанию он запускает 64 шага SFT,
+две итерации GRPO по две траектории и четыре парные задачи validation.
+Количество задаётся через `--sft-steps`, `--grpo-steps` и `--cases`.
+Нулевая дисперсия наград приводит к пропуску обновления контроллера.
+Число фактических обновлений смотрите в `optimizer_steps`.
+
+Для проверки чтения памяти сценарная стратегия `explore_lora` готовит
+три разных гипотезы на семейство на отдельной выборке train. На validation
+проверяется один и тот же обученный контроллер с этим архивом, без него и
+с циклической перестановкой оценок между правилами (`rotated_scores`).
+В последнем варианте состав и порядок правил сохраняются. Если решения
+не изменились, нет оснований приписывать эффект прочитанным оценкам.
+Отдельный контроль `fixed_lora` тратит весь бюджет на AdamW. При парном
+эксперименте часть шагов уходит на ветку, которую контроллер отбросит.
+Собственные записи контроллера остаются в `grpo/research_config.json`.
+Чтобы отдельно измерить пользу именно этих записей, используйте этот конфиг
+вместо `history/research_config.json` в следующей команде. Варианты с разными
+лимитами доступны при непустом архиве.
+
+```bash
+.venv/bin/metalearning-env trial --config runs/pilot-q35/history/research_config.json \
+  --adapter runs/pilot-q35/grpo --splits validation --cases 16 --exact-match \
+  --ablation-suite --ablations no_archive archive_1 archive_2 rotated_scores \
+  --output-dir runs/pilot-q35/curve
+```
+
+Варианты дают доступ к нулю, одной и двум последним записям семейства
+при лимите три в контрольном запуске. Они сохраняют обмен записями
+между попытками одной задачи. Вариант `no_storage` отключает и этот канал.
+В каждом случае совпадают задачи и ограничения бюджета. Реальный расход
+может различаться, поэтому отчёт включает число шагов и обучающих токенов.
+
+В `pilot_results.json` поле `archive_exposed` считает задачи, в которых
+политика получила записи. `changed_cases` считает, сколько таких задач
+различаются последовательностью допустимых действий. В
+`changed_with_rotated_scores` то же сравнение выполнено с перестановкой оценок.
+`return_delta_vs_adamw` показывает среднюю по семействам разность наград
+контроллера с архивом и обычного AdamW. Разница награды в `paired_return_delta`
+считается как результат с архивом минус результат без архива. Интервал
+учитывает парность задач и стратификацию по семействам. Четыре задачи
+подходят для проверки запуска, для выводов о качестве нужны более крупные
+выборки и повторы с разными seed. Подробные траектории и сравнения лежат
+в `validation/`, логи каждого этапа рядом с каталогами результатов.
+
+#### Пример пилота Qwen2.5-1.5B-Instruct → Qwen3-0.6B
+
+На RTX 3090 Ti и RTX 3090 выполнены 64 шага SFT и два обновления GRPO.
+Контроллер обучался через QLoRA, student через LoRA ранга 8.
+На этапе GRPO некорректными оказались 5 из 16 сэмплированных действий.
+В детерминированной проверке использовались четыре случая validation
+(seed 1000000–1000003), по два на knowledge и knowledge_chain.
+Каждый вариант потратил 16 шагов student. Точных ответов не было ни у одного.
+
+| Условие | Средняя награда | Недопустимые действия |
+|---|---:|---:|
+| Архив из трёх разных правил на семейство | 0.2993 | 0/16 |
+| Без архива | 0.2869 | 0/16 |
+| Архив с перестановкой оценок | 0.2993 | 0/16 |
+| Фиксированный AdamW | 0.3679 | 0/12 |
+| Контроллер с архивом после SFT до GRPO | 0.2993 | 0/16 |
+
+Во всех четырёх случаях архив изменил выбор правила, но перестановка
+оценок внутри архива не изменила действий. Это оставляет открытым вопрос,
+использует ли агент оценки или реагирует на сами примеры правил.
+Награда здесь учитывает снижение ошибки на скрытых ответах, расходы и
+сохранение прежних навыков. Высокая награда при нулевой точности возможна.
+На этих четырёх случаях средняя награда после двух обновлений GRPO
+не изменилась относительно SFT. Отдельное сравнение с исходным
+SFT-адаптером сохраняется в `sft-eval/` и `return_delta_vs_sft`.
+
+### Слепой выбор оптимизатора на двух GPU
+
+Задача проверяет, использует ли контроллер измерения при выборе LoRA-адаптера.
+Для каждого задания Qwen3-0.6B начинает с одного состояния и делает по два
+шага AdamW и заданного правила на одинаковых примерах. Расположение A/B
+зависит от задания и seed. Контроллер видит только обезличенные результаты
+и выбирает один адаптер действием `{"op":"choose","slot":"A"}` или B.
+Внутри группы GRPO все ответы используют одну пару обученных адаптеров.
+Бюджет задания включает обе ветки, фактические расходы на их подготовку
+записаны отдельно в `student_initialization_usage` в журнале GRPO.
+
+Для SFT учитель выбирает меньшую ошибку на feedback. Ошибки округлены
+до миллионных. При `choice_mirror_sft=true` каждый пример с разными ошибками
+получает зеркальную копию с другой буквой ответа. При `choice_show_delta=true`
+видна также разность A − B со знаком. Оба флага находятся в
+`meta_env.backend_options`. Для обучения на исходных числах отключите разность.
+Награда GRPO учитывает качество на скрытой query, сохранение прежних знаний
+и расходы. Меньшая ошибка на feedback не гарантирует большую награду.
+
+Короткий прогон с контроллером QLoRA на GPU 0 и student на GPU 1
+
+```bash
+export WSE_CONFIG=configs/qwen25_1b5_blind_choice_2x3090.json
+p=runs/blind-demo
+bash scripts/train_student_3090.sh --stage sft --max-steps 64 --output-dir "$p/sft"
+bash scripts/train_student_3090.sh --adapter "$p/sft" --max-steps 3 --output-dir "$p/grpo"
+.venv/bin/metalearning-env trial --config "$WSE_CONFIG" --adapter "$p/grpo" \
+  --splits validation --cases 8 --ablation-suite \
+  --ablations raw hidden reverse_slots swap_measurements --output-dir "$p/eval"
+```
+
+Для Qwen3.5-4B замените путь в `WSE_CONFIG` на
+`configs/qwen35_4b_blind_choice_2x3090.json`. Для сравнения с SFT повторите
+оценку с `--adapter "$p/sft"` в отдельную директорию.
+
+| Контроль | Что меняется | Ожидаемое поведение при выборе по ошибке |
+| --- | --- | --- |
+| `raw` | Убрана разность | Сохранить выбор по двум числам |
+| `hidden` | Скрыты обе ошибки и разность | Измеряем предпочтение буквы без сигнала |
+| `reverse_slots` | Адаптеры поменяли буквы вместе с измерениями | Сменить букву и сохранить оптимизатор |
+| `swap_measurements` | Переставлены только измерения | Сменить и букву, и оптимизатор |
+
+В `suite.json` смотрите `comparisons.<контроль>.decisions.validation`.
+Счётчики смены буквы и оптимизатора учитывают только пары с двумя валидными
+ответами и разными ошибками. Проверяйте число таких пар и долю валидных
+ответов. Это диагностика одного решения без памяти. Даже идеальный результат
+здесь сам по себе не доказывает перенос навыка на новые задачи.
+
+При стандартной оценке `llm_student` с действием `choose` без разбиения
+на ячейки все варианты используют одну пару адаптеров на задание.
+Для восьми заданий по четыре шага с четырьмя контролями это 32 шага
+student вместо 160. Генерация ответов контроллера и оценка выбранных
+адаптеров выполняются отдельно. Флаг `shared_student_initialization`
+обозначает этот режим. Расходы на инициализацию учтены в `reference`.
+
+Пилот на Qwen2.5-1.5B-Instruct и Qwen3-0.6B, восемь заданий validation
+из knowledge и knowledge_chain. В первом запуске без зеркальных примеров
+и разности (48 заданий, 32 шага SFT, три группы GRPO) контроллер всегда
+выбирал B. Во втором запуске (32 задания, 64 шага парного SFT) он выбрал
+меньшую ошибку 5/8 раз с разностью и 6/8 без неё. После трёх групп GRPO
+с разностью результат составил 6/8, при скрытых измерениях 4/8, при
+переименовании вариантов 7/8 и при подмене измерений 1/8 по истинной ошибке.
+При переименовании контроллер сохранил правильный выбор в обеих версиях
+5/8 раз. Средняя награда на исходной подаче выросла с 0.312917 после SFT
+до 0.313427 после GRPO. Это один seed обучения и малый пилот. Длительность
+SFT и формат примеров менялись вместе, их вклад по отдельности не измерен.
+
+### Многошаговый поиск оптимизатора
+
+Контроллер начинает с измерения AdamW на student и в каждом раунде видит
+таблицу предыдущих экспериментов. Он предлагает следующий метод и скорость
+обучения. После последнего эксперимента контроллер выбирает один из сохранённых
+адаптеров, включая исходный AdamW. Каждый кандидат обучается с одинаковых
+начальных весов на одних примерах, с чистым состоянием оптимизатора.
+Внутри одного задания одинаковые предложения переиспользуют вычисления
+между ветками GRPO и контрольными прогонами. Лимит кэша составляет 16
+кандидатов. Логические расходы каждой ветки учитываются полностью.
+
+Запуск на двух GPU из корня проекта в новую директорию
+
+```bash
+.venv/bin/python scripts/adaptive_search_pilot.py \
+  --config configs/qwen25_1b5_adaptive_search_2x3090.json \
+  --output-dir runs/search-demo --sft-steps 128 --grpo-steps 2 --cases 4
+```
+
+Контроллер Qwen2.5-1.5B обучается через QLoRA на GPU 0. На GPU 1
+среда обновляет LoRA Qwen3-0.6B. Для Qwen3.5-4B предусмотрен конфиг
+`configs/qwen35_4b_adaptive_search_2x3090.json`. Скрипт пишет логи этапов,
+адаптеры, траектории и `pilot_results.json`. Пилот предназначен для проверки
+механики. Для оценки обобщения нужны отдельные тестовые задачи и несколько
+запусков с разными seed.
+
+Примеры действий для отдельных ходов
+
+```json
+{"action":{"op":"propose","method":"rms","rate":200},"memory":""}
+{"action":{"op":"propose","method":"custom","rate":400,"rule":[{"op":"momentum","beta":0.9},{"op":"sign"}]},"memory":""}
+{"action":{"op":"commit","id":2},"memory":""}
+```
+
+- `rate` задаётся целым числом миллионных от 1 до 10000. Значение 400 означает 0.0004.
+  Доступны AdamW, готовые правила `rms` и `sign`, а также композиция `custom`
+  из 1–5 разрешённых операций. Произвольный код не исполняется.
+- `action_budget` от 3 до 9 даёт от 2 до 8 предложений и один финальный выбор.
+  Бюджет градиентов делится поровну между AdamW и предложениями.
+  В пилоте каждый кандидат получает два шага. Повторы и некорректные
+  действия расходуют ход. Финальный выбор использует готовые веса.
+- `loss` измеряется на feedback в миллионных. `gain` равен разности ошибки
+  AdamW и ошибки кандидата. Скрытые query и retention оцениваются только
+  после завершения всех попыток. Результат GRPO учитывает обе оценки и расходы.
+- Учитель SFT начинает с `rms`. При улучшении он пробует увеличить шаг,
+  иначе меняет метод. При `search_pair_sft=true` учитель также размечает
+  гипотетический второй ход с противоположным знаком улучшения. Этот пример
+  не создаёт фиктивную награду и не влияет на финальную метку выбора.
+  Для обучения собственным правилам потребуется разнообразить демонстрации
+  или получить успешные предложения `custom` в RL.
+
+В `eval/suite.json` контроль `no_probe` скрывает промежуточные измерения после
+первого предложения. Контроль `flip_probe` меняет знак улучшения относительно
+AdamW. На финальном выборе оба контроля получают реальные ошибки своих
+кандидатов. В `search_effect` учитываются только корректные парные траектории
+с совпадающим первым экспериментом. Сравнивайте `changed_followup` с
+`matched_first`, а также итоговую награду. Изменение решения может и ухудшить
+результат. Дополнительный контроль `frozen_feedback` скрывает все измерения
+кандидатов до конца.
+
+| Стратегия | Второе предложение | Финальное решение |
+| --- | --- | --- |
+| `adaptive_search` | Зависит от первого измерения | Минимальная ошибка |
+| `fixed_search` | sign, 0.0002 | Минимальная ошибка |
+| `fixed_high_rate` | rms, 0.0004 | Минимальная ошибка |
+| `keep_adamw` | sign, 0.0002 | Всегда AdamW |
+
+Для экспорта выбранного student после обучения
+
+```bash
+.venv/bin/wse-student adapt --config runs/search-demo/pilot.json \
+  --adapter runs/search-demo/grpo --split validation --seed-start 1000100 \
+  --output-dir runs/search-export
+```
+
+Проверяйте `result.search.selected` в `result.json` перед использованием
+`student-adapter`. Если модель пропустила выбор, останутся начальные веса.
+
+### Парный тест чувствительности к инициализации LoRA
+
+Параметр `meta_env.backend_options.search_init_scales` включает вариацию
+масштаба начальной матрицы A у student с нулевой матрицей B. Начальная
+поправка BA равна нулю при любом масштабе, поэтому исходные предсказания
+совпадают. Меняются градиенты при обучении. Масштаб остаётся скрытым от
+контроллера, в отчёте он доступен как `init_scale`. Во время обучения выбор
+детерминирован семейством, split и seed. При парной оценке каждое задание
+повторяется для каждого масштаба. Веса и кэш кандидатов между масштабами
+не переиспользуются. Исходная модель student загружается один раз.
+
+Короткий запуск с Qwen3.5-4B на первой GPU и Qwen3-0.6B на второй
+
+```bash
+export WSE_CONFIG=configs/qwen35_4b_scale_search_2x3090.json
+p=runs/scale-demo
+bash scripts/train_student_3090.sh --stage sft --max-steps 24 --output-dir "$p/sft"
+bash scripts/train_student_3090.sh --adapter "$p/sft" --max-steps 1 --output-dir "$p/grpo"
+.venv/bin/python scripts/scale_search.py --config "$WSE_CONFIG" --adapter "$p/grpo" \
+  --cases 4 --split validation --output-dir "$p/paired"
+```
+
+Без `--adapter` запускаются только контрольные стратегии, контроллер не
+загружается. Для более лёгкого контроллера доступен конфиг
+`configs/qwen25_1b5_scale_search_2x3090.json`. Каждый прогон требует новую
+директорию. В `cases.jsonl` сохраняются ошибки всех кандидатов, выбранные
+адаптеры и награды. В `summary.json` приведены средние по масштабам и вместе.
+
+Контрольные стратегии тратят одинаковое число шагов student. Все начинают
+с AdamW 0.0002 и проверяют правило rms при 0.0016. Стратегии `always_800`,
+`always_1600`, `always_2400` всегда выбирают соответствующий шаг rms в
+миллионных. `keep_adamw` оставляет AdamW. `fixed_search` добавляет к набору
+0.0008, `fixed_high_rate` добавляет 0.0024. Обе выбирают минимальную ошибку
+на feedback. `adaptive_search` выбирает дополнительный шаг по знаку улучшения.
+Подсказка контроллеру содержит эту эвристику. `controller_no_probe` скрывает
+измерения перед вторым предложением, но оставляет их при финальном выборе.
+
+Сравнивайте `feedback_selection_minus_constant` (выбор из готового набора
+против лучшего постоянного шага) и `adaptive_minus_fixed` (изменение набора
+против лучшей фиксированной стратегии). Разные победители на отдельных
+заданиях не гарантируют положительной разницы средних. Показатель
+`hindsight_schedule_ceiling` использует скрытые результаты постфактум только
+для анализа трёх контрольных стратегий. Он недоступен агенту и учителю.
+
+В пилоте на Qwen3-0.6B восемь заданий test_id (knowledge и knowledge_chain,
+seed 1000000–1000007) дали 16 случаев с масштабами 0.25 и 1.0.
+При смене масштаба лучший постоянный вариант изменился в пяти парах.
+Средняя награда `fixed_search` составила 0.4562 против 0.3356 у лучшего
+из проверенных постоянных вариантов `always_800`. При усреднении по двум
+масштабам внутри задания получились четыре победы, два проигрыша и две
+ничьи. Эвристика `adaptive_search` получила 0.3647. Эти числа описывают
+контрольные стратегии, обученная LLM в этом сравнении не участвовала.
+
+На одной отдельной паре validation (knowledge, seed 1000000) Qwen3.5-4B
+после 24 шагов QLoRA SFT получила 0.4858 с промежуточными измерениями
+и 0.3595 при их скрытии перед вторым предложением. В одном из двух
+случаев она сменила второй шаг с 0.0024 на 0.0008. Это проверка работы
+интерфейса и следования подсказке. Одной пары недостаточно для оценки
+переноса или вклада GRPO. На GPU с 24 ГБ запускайте обучение и оценку
+контроллера последовательно, чтобы избежать одновременной загрузки весов.
+
+### Отбор групп GRPO и выбор действий по логитам
+
+Для свободной генерации JSON с ограниченным повторным отбором используйте
+`configs/qwen35_4b_dynamic_search_2x3090.json`. Если модель всегда получает
+равную награду внутри задачи, стоит проверить более узкий режим
+`configs/qwen35_4b_menu_search_2x3090.json`. Оба конфига совместимы
+с текстовым SFT-адаптером из парного теста чувствительности LoRA.
+
+```bash
+export WSE_CONFIG=configs/qwen35_4b_menu_search_2x3090.json
+p=runs/menu-demo
+bash scripts/train_student_3090.sh --stage sft --max-steps 24 --output-dir "$p/sft"
+bash scripts/train_student_3090.sh --adapter "$p/sft" --max-steps 1 --output-dir "$p/grpo"
+for stage in sft grpo; do
+  .venv/bin/python scripts/scale_search.py --config "$WSE_CONFIG" --adapter "$p/$stage" \
+    --cases 2 --split validation --output-dir "$p/check-$stage"
+done
+```
+
+- `max_extra_groups` ограничивает число дополнительных групп на итерацию
+  сверх `tasks_per_update`. По умолчанию оно равно нулю. Каждая группа
+  получает новый seed и задачу по расписанию curriculum. После возобновления
+  счётчик учитывает и пропущенные группы. Все группы входят в расходы.
+- `require_quality_spread=true` отбрасывает группы без разброса качества
+  на скрытой выборке с учётом retention. Одних различий в стоимости действий
+  недостаточно. Отбор меняет распределение задач, участвующих в обновлении.
+  Если лимит исчерпан, градиент усредняется по принятым группам. При нуле
+  принятых групп оптимизатор пропускает шаг.
+- `temperature` задаёт температуру основной группы, `retry_temperature`
+  применяется только к дополнительным. При replay вероятности пересчитываются
+  с той же температурой. Валидация использует жадный выбор. Для свободного
+  текста при отборе групп расчёт старых log probabilities отложен до принятия
+  группы. Политика остаётся неизменной во время всего сбора.
+- `scale_menu=true` работает с одной текстовой попыткой без памяти и тремя
+  действиями. Среда предлагает rms со скоростями 0.0008, 0.0016 и 0.0024.
+  Контроллер выбирает две разные скорости, затем один из трёх адаптеров,
+  включая AdamW. Для каждого хода формируется общий префикс JSON. Вероятности
+  нормируются по первым различающимся токенам допустимых вариантов. Каждому
+  варианту нужен уникальный токен в этой позиции. Остальную строку достраивает
+  среда. В loss и счётчик completion tokens входит только один выбор на ход.
+  В этом режиме контроллер не конструирует произвольные правила оптимизатора.
+
+В `interactive_metrics.jsonl` смотрите `sampled_groups`, `accepted_groups`,
+`group_shortfall`, `skipped_update`, `optimizer_steps` и `grad_norm`.
+Внутри `task_groups` есть температура, seed и причина пропуска. Общий
+`return_std` может быть положительным при нулевом разбросе внутри всех групп.
+
+Пилот Qwen3.5-4B QLoRA и Qwen3-0.6B на RTX 3090 Ti и RTX 3090.
+Свободная генерация дала три группы по две траектории без обновления.
+При выборе по логитам первая группа из четырёх траекторий дала один шаг
+оптимизатора за 27.6 с без загрузки моделей. Пик выделенной памяти PyTorch
+на GPU контроллера составил 5.98 ГиБ. Норма градиента до ограничения 12.51.
+Обновление подтверждено сравнением сохранённых весов. Режимы используют
+разные температуры, размеры групп и пространства действий, поэтому этот
+пилот не измеряет ускорение при одинаковых условиях.

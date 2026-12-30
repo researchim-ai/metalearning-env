@@ -53,7 +53,9 @@ def load_model(config, adapter=None, trainable=True):
     if config.get("qlora", False) and trainable:
         model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True,
                     gradient_checkpointing_kwargs={"use_reentrant": False})
-    processor = (AutoProcessor if multimodal else AutoTokenizer).from_pretrained(config["model"])
+    # Text-only trials never need the optional video processor of a VLM.
+    use_processor = multimodal and config.get("visual_observations", True)
+    processor = (AutoProcessor if use_processor else AutoTokenizer).from_pretrained(config["model"])
     tokenizer = getattr(processor, "tokenizer", processor)
     tokenizer.padding_side = "left"
     if tokenizer.pad_token_id is None:

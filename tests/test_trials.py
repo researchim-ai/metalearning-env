@@ -85,15 +85,16 @@ def test_group_centering_and_asymmetric_clipping():
     assert cispo.grad.item()==pytest.approx(-1.2)
 
 
-def test_only_response_tokens_have_log_probability_targets():
+@pytest.mark.parametrize("temperature",[1.,1.35])
+def test_only_response_tokens_have_log_probability_targets(temperature):
     transformers=pytest.importorskip("transformers")
     model=transformers.GPT2LMHeadModel(transformers.GPT2Config(vocab_size=16,n_positions=32,
         n_embd=16,n_layer=1,n_head=2,resid_pdrop=0.,embd_pdrop=0.,attn_pdrop=0.))
     model.eval()
     response=Response({"input_ids":torch.tensor([[1,2,3]]),"attention_mask":torch.ones(1,3,dtype=torch.long)},
-                      torch.tensor([4,5]),torch.zeros(2))
+                      torch.tensor([4,5]),torch.zeros(2),temperature)
     actual=token_logps(model,response,"cpu")
-    expected=model(input_ids=torch.tensor([[1,2,3,4,5]]),use_cache=False).logits[0,2:4].log_softmax(-1)
+    expected=model(input_ids=torch.tensor([[1,2,3,4,5]]),use_cache=False).logits[0,2:4].div(temperature).log_softmax(-1)
     expected=expected.gather(-1,torch.tensor([[4],[5]])).squeeze(-1)
     assert actual.shape==(2,)
     torch.testing.assert_close(actual,expected)
@@ -165,9 +166,7 @@ def test_interactive_sft_never_reads_query():
         assert "query" not in observation and len(completion["memory"])<=96
 
 
-@pytest.mark.parametrize("objective",["grpo","cispo"])
-def test_interactive_optimizer_and_adapter_resume_with_scripted_rollouts(tmp_path, monkeypatch, objective):
-    """Fixture tests real LoRA gradients/checkpointing, not on-policy efficacy."""
+def _scripted_setup(tmp_path,monkeypatch,objective="grpo",credit="trajectory"):
     pytest.importorskip("transformers")
     from transformers import GPT2Config, GPT2LMHeadModel, PreTrainedTokenizerFast
     from tokenizers import Tokenizer, models, trainers, pre_tokenizers, decoders
@@ -188,13 +187,25 @@ def test_interactive_optimizer_and_adapter_resume_with_scripted_rollouts(tmp_pat
         pad_token_id=tokenizer.pad_token_id,eos_token_id=tokenizer.eos_token_id))
     model.save_pretrained(base)
     root=dict(model=str(base),multimodal_model=False,bf16=False,use_cpu=True,lora_rank=2,lora_alpha=4,
-        tasks_per_update=2,curriculum={"enabled":True,"uniform_fraction":.3},
+        credit_assignment=credit,tasks_per_update=2,curriculum={"enabled":True,"uniform_fraction":.3},
         target_modules="all-linear",num_generations=2,max_steps=1,learning_rate=1e-4,beta=0.01,policy_objective=objective,
         output_dir=str(tmp_path/"run"),meta_env=dict(families=["affine"],hidden=4,support_size=4,
             pool_size=3,feedback_size=7,query_size=19,action_budget=2,gradient_budget=4),
         trial=dict(episodes=2,memory_chars=128))
+    return module,root,ScriptedSampler
+
+
+@pytest.mark.parametrize("credit",["trajectory","attempt_return_to_go"])
+@pytest.mark.parametrize("objective",["grpo","cispo"])
+def test_interactive_optimizer_and_adapter_resume_with_scripted_rollouts(tmp_path, monkeypatch, objective, credit):
+    """Fixture tests real LoRA gradients/checkpointing, not on-policy efficacy."""
+    module,root,_=_scripted_setup(tmp_path,monkeypatch,objective,credit)
     result=module.train_interactive(root)
     assert result["optimizer_steps"]==1
+    assert len(result["metrics"][0]["task_groups"][0]["credit_target_means"]) == (2 if credit=="attempt_return_to_go" else 1)
+    if credit=="attempt_return_to_go":
+        with pytest.raises(ValueError,match="credit_assignment"):
+            module.train_interactive({**root,"credit_assignment":"trajectory"},resume=str(tmp_path/"run"))
     assert len(result["metrics"][0]["task_groups"]) == 2 and result["curriculum"]["count"] == 2
     assert any("lora_B" in n and p.abs().sum()>0 for n,p in result["model"].named_parameters())
     assert (tmp_path/"run"/"adapter_model.safetensors").exists()
@@ -203,3 +214,144 @@ def test_interactive_optimizer_and_adapter_resume_with_scripted_rollouts(tmp_pat
     assert resumed["curriculum"]["count"] == 4
     finalized=module.train_interactive({**root,"max_steps":2},resume=str(tmp_path/"run"))
     assert finalized["optimizer_steps"] == 2 and finalized["metrics"] == []
+
+
+@pytest.mark.parametrize('objective',['uniform','late','last'])
+def test_return_to_go_excludes_earlier_costs_and_preserves_total(objective):
+    opts=TrialConfig(episodes=3,objective=objective,cost_weight=2.)
+    def policy(obs):
+        action={'op':'train','lr':.01,'steps':1} if obs['trial']['attempt']==1 else {'op':'stop'}
+        return {'action':action,'memory':'note'}
+    row=run_trial(create_episode(config(),13),policy,opts)
+    assert row['return_to_go'][0]==pytest.approx(row['meta_return'])
+    assert row['return_to_go'][1]==pytest.approx(-4*config().action_cost)
+    assert row['return_to_go'][2]==pytest.approx(-2*config().action_cost)
+    assert sum(row['reward_by_attempt'])==pytest.approx(row['meta_return'])
+
+
+def test_no_handoff_preserves_working_memory_and_isolates_attempts(tmp_path):
+    from weight_space_env.meta.ablations import run_suite
+    calls=[]
+    def factory():
+        seen=[]
+        calls.append(seen)
+        def policy(obs):
+            seen.append(obs['trial']['memory'])
+            return {'action':{'op':'train','lr':.01,'steps':1},'memory':str(len(seen))}
+        return policy
+    report=run_suite(config(),TrialConfig(episodes=2),factory,tmp_path,
+                     cases=1,selected=['no_handoff'])
+    assert calls==[['','1','2','3'],['','1','','3']]
+    assert report['comparisons']['no_handoff']['micro']['meta_return']['mean_paired_difference']==0
+
+
+def test_sft_no_handoff():
+    from weight_space_env.meta.interactive_training import interactive_sft_rows
+    rows=list(interactive_sft_rows(config(),TrialConfig(episodes=2,memory_mode='within_attempt'),1))
+    seen={}
+    for row in rows:
+        trial=json.loads(row['prompt'][-1]['content'])['trial']
+        seen.setdefault(trial['attempt'],trial['memory'])
+    assert seen=={1:'',2:''}
+
+
+def test_handoff_report_locates_effect_only_after_boundary(tmp_path):
+    from weight_space_env.meta.ablations import run_suite
+    def policy(obs):
+        train = obs['trial']['memory']=='ready'
+        return {'action':{'op':'train','lr':.01,'steps':1} if train else {'op':'stop'},
+                'memory':'ready' if not train else ''}
+    report=run_suite(config(),TrialConfig(episodes=2),lambda:policy,tmp_path,
+                     cases=3,splits=('test_id','test_ood'),selected=['no_handoff'])
+    groups=report['comparisons']['no_handoff']['handoff_by_split']
+    assert set(groups)=={'test_id','test_ood'}
+    for group in groups.values():
+        assert group['first_attempt_reply_mismatches']==0
+        first,second=group['attempts']
+        assert first['cost']==first['query_score']==0
+        assert second['cost']>0
+        assert second['reward']==pytest.approx(second['utility']-second['cost'])
+
+
+def test_dynamic_group_budget_resume_and_temperature(tmp_path,monkeypatch):
+    module,root,sampler=_scripted_setup(tmp_path,monkeypatch)
+    class FirstGroupFlat(sampler):
+        def __init__(self,*args,**kwargs):
+            super().__init__(*args,**kwargs)
+            if sampler.counter<=2:
+                self.good=False
+    monkeypatch.setattr(module,"LanguageSampler",FirstGroupFlat)
+    root.update(max_extra_groups=2,retry_temperature=1.35,seed_start=17,require_quality_spread=True)
+    result=module.train_interactive(root)
+    row=result["metrics"][0]
+    assert row["optimizer_steps"]==1 and row["accepted_groups"]==2
+    assert row["sampled_groups"]==3 and row["group_shortfall"]==0 and row["extra_groups"]==1
+    assert [g["seed"] for g in row["task_groups"]]==[17,18,19]
+    assert [g["temperature"] for g in row["task_groups"]]==[1.,1.,1.35]
+    assert row["task_groups"][0]["skip_reason"]=="zero_advantage"
+    assert result["curriculum"]["count"]==3
+    with pytest.raises(ValueError,match="retry_temperature"):
+        module.train_interactive({**root,"retry_temperature":1.5},resume=root["output_dir"])
+    resumed=module.train_interactive({**root,"max_steps":2},resume=root["output_dir"])
+    assert [g["seed"] for g in resumed["metrics"][0]["task_groups"]]==[20,21]
+    assert resumed["optimizer_steps"]==2
+
+
+def test_dynamic_groups_stop_at_cap_with_cost_only_signal(tmp_path,monkeypatch):
+    module,root,_=_scripted_setup(tmp_path,monkeypatch)
+    run=module.run_trial
+    def equal_quality(*args,**kwargs):
+        result=run(*args,**kwargs)
+        result["weighted_utility_gain"]=0.
+        result["meta_return"]=-result["cost"]
+        return result
+    monkeypatch.setattr(module,"run_trial",equal_quality)
+    root.update(max_extra_groups=1,require_quality_spread=True)
+    result=module.train_interactive(root)
+    row=result["metrics"][0]
+    assert row["skipped_update"] and row["sampled_groups"]==3 and row["group_shortfall"]==2
+    assert result["optimizer_steps"]==0 and row["model_calls"]>=12
+    assert all(g["skip_reason"]=="no_quality_spread" for g in row["task_groups"])
+    for args in ({"max_extra_groups":-1},{"retry_temperature":0},{"temperature":float("nan")}):
+        with pytest.raises(ValueError):
+            module.train_interactive({**root,**args})
+
+
+def test_flat_rewards_no_float32_rounding_advantage():
+    for n in (3,7,10):
+        assert not relative_advantages([.1234567]*n,True).any()
+
+
+def test_scale_menu_sampling_replay_and_gradients():
+    from weight_space_env.meta.interactive import LanguageSampler,scale_menu,menu_prefix
+    transformers=pytest.importorskip("transformers")
+    model=transformers.GPT2LMHeadModel(transformers.GPT2Config(vocab_size=128,n_positions=128,
+        n_embd=16,n_layer=1,n_head=2,resid_pdrop=0.,embd_pdrop=0.,attn_pdrop=0.)).eval()
+    class CharTokenizer:
+        def encode(self,text,**kwargs):
+            return list(text.encode('ascii'))
+        def apply_chat_template(self,*args,**kwargs):
+            return {"input_ids":torch.tensor([[2,3,4]])}
+    sampler=LanguageSampler(model,CharTokenizer(),{"scale_menu":True,"temperature":4.},"cpu")
+    obs={"kind":"adaptive_optimizer_search","actions":{"allowed":["propose"],"probe_rate":1600},
+         "candidates":[{"method":"adamw","rate":200,"id":0}]}
+    for i in range(3):
+        if i==2:
+            obs["actions"]={"allowed":["commit"]}
+        choices=scale_menu(obs)
+        assert len(choices)==[3,2,3][i]
+        reply=json.loads(sampler(obs))
+        assert reply["action"] in choices and reply["memory"]==""
+        response=sampler.responses[-1]
+        logps=token_logps(model,response,"cpu")
+        torch.testing.assert_close(logps,response.old_logps)
+        logits=model(**response.prompt,use_cache=False).logits[0,-1,list(response.choices)]
+        expected=(logits/4).log_softmax(0)[response.choices.index(response.completion.item())]
+        torch.testing.assert_close(logps[0],expected)
+        (-logps.sum()).backward()
+        assert model.lm_head.weight.grad.abs().sum()>0
+        if i<2:
+            obs["candidates"].append({**reply["action"],"id":i+1})
+    assert sampler.usage["completion_tokens"]==3
+    with pytest.raises(ValueError,match="unique tokens"):
+        menu_prefix({"input_ids":torch.tensor([[2]])},CharTokenizer(),[{"rate":i} for i in (10,11,20)])

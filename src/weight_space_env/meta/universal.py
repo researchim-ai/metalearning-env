@@ -10,6 +10,12 @@ def universal_baseline():
     student = llm_baseline("feedback_lora")
     def policy(obs):
         backend = obs.get("backend")
+        if backend == "repair_lab":
+            from .repair_lab import repair_policy
+            return repair_policy(obs)
+        if backend == "inner_rl":
+            from .inner_rl import inner_policy
+            return inner_policy(obs)
         if backend == "continual_harness":
             from .continual import continual_policy
             return continual_policy(obs)
@@ -21,6 +27,10 @@ def universal_baseline():
             return memory_policy(obs)
         if backend == "agent" or obs.get("kind") == "active_system_identification":
             return agent(obs)
+        if obs.get("kind")=="adaptive_optimizer_search":
+            return llm_baseline("adaptive_search")(obs)
+        if obs.get("kind")=="blind_optimizer_choice":
+            return llm_baseline("lower_loss")(obs)
         if backend == "llm_student" or obs.get("kind") == "causal_lm_adaptation":
             return student(obs)
         allowed = obs["actions"]["allowed"]
